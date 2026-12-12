@@ -15,8 +15,14 @@ export const ACCOUNT_BASE = 'https://api.trae.cn';
 /** 登录授权页的 host。 */
 export const CONSOLE_BASE = 'https://www.trae.cn';
 const EXCHANGE_PATH = '/cloudide/api/v3/trae/oauth/ExchangeToken';
-const IDE_VERSION = '3.3.104';
-const IDE_VERSION_CODE = '20260929';
+// 对话请求头的 `x-ide-version` / `x-ide-version-code`。**这两个是抓包得的官方真值**
+// （2026-12-12 Windows 3.4.33 实测），不是猜的：
+// - `x-ide-version` = product.json 的 `appVersion`
+// - `x-ide-version-code` = 客户端 build 号，**跟着版本走**（旧值 20260929 已作废）；
+//   这个头是配置闸门，错值会让 `batch_get_detail_param` 静默返回空模型目录（见 recon §15.3/§21.2）。
+// 注意 `x-ide-version-code` 按接口分档：代码补全类接口用的是另一档（20260212），别照抄。
+const IDE_VERSION = '3.4.33';
+const IDE_VERSION_CODE = '20261124';
 const APP_ID = '6eefa01c-1036-4c7e-9ca5-d891f63bfcd8';
 /** OAuth 客户端 id，登录换令牌和后续刷新都用它（取自客户端的 product.json）。 */
 export const TRAE_CLIENT_ID = 'ono9krqynydwx5';
@@ -263,20 +269,33 @@ export async function refreshTraeCredential(credential: TraeCredential): Promise
 
 /**
  * Trae 后端认的请求头，照客户端自己发的那一套填。
- * `x-device-id` 是 `sha256(machineId)` 的前 32 位；`machineId` 为空时这个头整个不发。
+ *
+ * 2026-12-12 抓官方 3.4.33 真机（recon §21）后有四处对齐：
+ * - `User-Agent` 必须是 `TraeClient/TTNet`（客户端所有请求都这么发）；
+ * - `x-harness` / `x-bridge-transport` 是客户端的身份声明（aha 桥接的 harness）；
+ * - `x-ide-version-type` 报 `stable`；
+ * - `x-device-id` 优先用凭据里的 aha 真号（`checkinDeviceId`），没有才退回
+ *   `sha256(machineId)` 前 32 位——官方发的是 16 位数字真号，两者算法都不同，
+ *   这是设备指纹差异（§21.3）。
  */
 export function traeHeaders(credential: any) {
   const machineId = credential.machineId || '';
-  const deviceId = machineId ? crypto.createHash('sha256').update(machineId).digest('hex').substring(0, 32) : '';
+  // 和账号接口同源：aha 真号优先，其次自造号，都没有才用 machineId 派生。
+  const realDeviceId = effectiveDeviceId(credential);
+  const deviceId = realDeviceId || (machineId ? crypto.createHash('sha256').update(machineId).digest('hex').substring(0, 32) : '');
   const headers: Record<string, string> = {
     Authorization: `Cloud-IDE-JWT ${credential.token}`,
     'X-Cloudide-Token': credential.token,
+    'User-Agent': 'TraeClient/TTNet',
     'x-uid': credential.userId || '',
     'x-app-id': APP_ID,
     'x-machine-id': machineId,
     'x-request-id': crypto.randomUUID(),
     'x-ide-version': IDE_VERSION,
     'x-ide-version-code': IDE_VERSION_CODE,
+    'x-ide-version-type': 'stable',
+    'x-harness': '1',
+    'x-bridge-transport': 'aha',
     'x-device-type': 'windows',
     'x-os-version': 'Windows 10',
     'Content-Type': 'application/json',

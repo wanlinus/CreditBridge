@@ -210,7 +210,7 @@ export function webQuery(credential: DoubaoCredential): string {
 export function userAgent(): string {
   return (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ' +
-    `Chrome/147.0.0.0 Safari/537.36 SamanthaDoubaoWork/${DOUBAO_VERSION || '2.38.3'}`
+    `Chrome/147.0.0.0 Safari/537.36 SamanthaDoubaoWork/${DOUBAO_VERSION || '2.38.11'}`
   );
 }
 
@@ -346,7 +346,7 @@ export async function fetchIdentity(): Promise<{ clientVersion: string }> {
       locale: 'zh',
       os_info: '10.0.19045',
       platform: 'windows_x64',
-      version: DOUBAO_VERSION || '2.38.3',
+      version: DOUBAO_VERSION || '2.38.11',
     }),
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });

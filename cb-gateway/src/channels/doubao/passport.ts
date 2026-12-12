@@ -97,7 +97,7 @@ function passportQuery(deviceId: string): string {
     device_id: deviceId,
     os_type: '1',
     terminal_type: '1',
-    version_code: '2.38.7',
+    version_code: '2.38.11',
   }).toString();
 }
 

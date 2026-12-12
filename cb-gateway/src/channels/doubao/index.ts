@@ -41,11 +41,11 @@ export const doubaoChannel = defineChannel({
   // 客户端身份：`SamanthaDoubaoWork/<版本>` 后缀和 `pc_version` 都用它。
   // **全项目唯一的版本值**：`auth.ts` 的 `DOUBAO_VERSION` 是空串，靠 `configure()` 注入。
   identity: {
-    clientVersion: '2.38.3',
+    clientVersion: '2.38.11',
   },
 
   /**
-   * `/version/upgrade/pull` 查最新版本（实测当前 `2.38.3` → 最新 `2.38.7`）。
+   * `/version/upgrade/pull` 查最新版本（实测客户端 `2.38.11` → 上游最新 `2.38.21`，2026-11-29）。
    * **这条要 cookie**：不带回 `710012001 invalid gateway identity`，
    * 所以没有 ready 账号时查不到，`fetchIdentity` 会抛错、由 `channel-versions.ts` 保留旧值。
    */
