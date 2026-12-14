@@ -5,7 +5,7 @@
 import { defineChannel } from '../types.ts';
 import { configureIdentity, fetchIdentity, mintSelfDeviceId, setLogger } from './auth.ts';
 import { catalog, modelList, setModelsLogger } from './models.ts';
-import { chatTrae, setUpstreamLogger } from './upstream.ts';
+import { chatTrae, probeAccountChat, setUpstreamLogger } from './upstream.ts';
 import { loginLoopback as traeLoginLoopback, runTraeLogin } from './login.ts';
 import {
   claimCheckin,
@@ -67,9 +67,21 @@ export const traeChannel = defineChannel({
     };
   },
 
-  /** 凭据还能不能用：读一次签到状态（最轻的账号接口）。 */
+  /**
+   * 凭据还能不能用：先读一次签到状态，再验一次对话。
+   * **只读签到不够**——账号接口对不被接受的设备号一律放行，坏号只会在对话时以
+   * `4011`（文案写 rate limit，实为设备准入）暴露，用户点「检测」时却看到「就绪」。
+   */
   async probe(account) {
     await getCheckinStatus(account);
+    const chat = await probeAccountChat(account);
+    if (!chat.ok) {
+      throw new Error(
+        chat.reason === 'device'
+          ? `对话验证未通过（code ${chat.code}）：上游不接受这个设备号，去账号页点「换设备号」再试`
+          : `对话验证没做成（code ${chat.code}）：上游对候选模型都回了错，换设备号大概率也没用`,
+      );
+    }
     return {
       uid: account.credential?.userId,
       username: account.credential?.username,

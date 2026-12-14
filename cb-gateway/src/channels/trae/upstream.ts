@@ -10,7 +10,7 @@ import { usableCredential } from '../../core/accounts.ts';
 import { UpstreamError, retryAfterAt } from '../../shared/upstream-error.ts';
 import { asCredentialError } from '../../shared/credential-error.ts';
 import { CHAT_BASE, refreshTraeCredential, traeHeaders } from './auth.ts';
-import { traeVariantModelName } from './models.ts';
+import { fetchModels, traeVariantModelName, type TraeModelConfig } from './models.ts';
 
 /** 模块级日志出口：`traeVariantModelName()` 拿不到流式函数里的 `log` 参数，由通道在 `configure()` 里接上。 */
 let logSink: any = null;
@@ -23,6 +23,10 @@ function log(...args: unknown[]) {
 
 const CHAT_PATH = '/api/agent/v3/llm_utils_chat';
 const UPSTREAM_TIMEOUT_MS = 600000;
+/** 探测只读到第一帧，不需要等整段回答。 */
+const PROBE_TIMEOUT_MS = 20000;
+/** 探测最多试几个模型：目录里第三方模型常回 `4001 param is invalid`，不能只看第一个。 */
+const PROBE_MODEL_ATTEMPTS = 8;
 
 /** Trae 的思考档位是 light / high / extra_high，和 OpenAI 的 `reasoning_effort` 不是一套，所以显式映射、不透传。 */
 function mapReasoningLevel(effort: any) {
@@ -295,6 +299,92 @@ export function mapTraeTokenUsage(data: any): any | null {
     ...(typeof data.reasoning_tokens === 'number' ? { completion_tokens_details: { reasoning_tokens: data.reasoning_tokens } } : {}),
     ...(Object.keys(details).length > 0 ? { prompt_tokens_details: details } : {}),
   };
+}
+
+export interface ChatProbeResult {
+  ok: boolean;
+  code: string;
+  /** `device`：上游拒绝这套「客户端 + 设备号」（4011），换模型也没用；`model`：候选模型都不认这份请求。 */
+  reason: 'device' | 'model';
+}
+
+/**
+ * 探测候选顺序：官方 DeepSeek 排前面。第三方模型（`Kuka-T` 等）实测回 `4001 param is invalid`——
+ * 那是模型自己的参数要求不同，不代表设备被拒，照它的结果换设备号是瞎折腾。
+ */
+function probeCandidates(models: TraeModelConfig[]): TraeModelConfig[] {
+  const usable = models.filter((item) => item.maxModelName || item.devModelName);
+  const preferred = usable.filter((item) => /deepseek/iu.test(item.id));
+  const rest = usable.filter((item) => !preferred.includes(item));
+  return [...preferred, ...rest].slice(0, PROBE_MODEL_ATTEMPTS);
+}
+
+/** 发一次最小对话，只读到第一帧。 */
+async function probeOnce(credential: any, model: TraeModelConfig): Promise<{ ok: boolean; code: string }> {
+  const body = buildTraeBody(
+    { model: model.id, messages: [{ role: 'user', content: 'ping' }], stream: true },
+    crypto.randomUUID(),
+    model.maxModelName || model.devModelName || null,
+  );
+  const response = await fetch(`${CHAT_BASE}${CHAT_PATH}`, {
+    method: 'POST',
+    headers: traeHeaders(credential),
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+  });
+  if (!response.ok) {
+    await response.text().catch(() => '');
+    return { ok: false, code: `http_${response.status}` };
+  }
+
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  try {
+    for await (const chunk of response.body!) {
+      buffer += decoder.decode(chunk, { stream: true });
+      if (buffer.includes('event:output')) return { ok: true, code: '' };
+      const code = /"code":(\d+)/u.exec(buffer);
+      if (code && buffer.includes('event:error')) return { ok: false, code: code[1] };
+      // 只回 done、没有 output 也算不通：空答说明上游没真干活。
+      if (buffer.includes('event:done')) return { ok: false, code: 'no_output' };
+    }
+  } finally {
+    // 提前 return 时要主动断流，否则这条上游连接会一直挂着；已被迭代器关掉时 cancel 会抛，忽略即可。
+    try {
+      await response.body?.cancel();
+    } catch {
+      /* 流已经关了 */
+    }
+  }
+  return { ok: false, code: 'no_output' };
+}
+
+/**
+ * 用一次最小对话验证「这套凭据 + 凭据里的设备号」真能不能说话。
+ *
+ * **账号接口测不出来**：签到 / 额度 / 模型目录对不被上游接受的设备号一律放行——2026-12-14 的
+ * tr-5 就是余额 1500、目录 19 个都正常，一对话全是 `4011`（文案写 rate limit，实为设备准入）。
+ * 判据只能靠真发一次请求、读到 `event:output` 才算过；模型本身的错（4001）要换下一个模型再测。
+ */
+export async function probeChatCapability(credential: any): Promise<ChatProbeResult> {
+  const candidates = probeCandidates(await fetchModels(credential));
+  if (candidates.length === 0) throw new Error('Trae 模型目录里没有带变体的模型，没法验证对话');
+
+  let lastCode = '';
+  for (const model of candidates) {
+    const result = await probeOnce(credential, model);
+    if (result.ok) return { ok: true, code: '', reason: 'model' };
+    // 4011 就是「我不服务你」（上限/设备/版本都回它），换模型不会变。
+    if (result.code === '4011') return { ok: false, code: result.code, reason: 'device' };
+    lastCode = result.code;
+  }
+  return { ok: false, code: lastCode || 'no_output', reason: 'model' };
+}
+
+/** 账号版的探测：先拿可用凭据（快过期会顺带刷新并写回），再验对话。 */
+export async function probeAccountChat(account: Account): Promise<ChatProbeResult> {
+  const credential = await usableCredential(account, refreshTraeCredential);
+  return probeChatCapability(credential);
 }
 
 /** 把一次对话补全转发给 Trae，再按 OpenAI 形状吐回来。流式给 generator、非流式给聚合好的 JSON，失败抛 `UpstreamError` 让路由层改账号状态——通道不碰 HTTP 响应。
