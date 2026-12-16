@@ -1,56 +1,37 @@
-// Loomy（讯飞）凭据与账号服务。登录态只有**一个**字段：讯飞账号的 `session`，没有 refresh token，
-// 所以 `refreshLoomyCredential` 直接抛错而不是去上游换令牌。
-// 两个域名两套认证别混：`account.xfinfr.com` 走 HMAC-SHA1 签名，`loomyad.xunfei.cn/api/v1`
-// 走 `token` 头 + `Authorization: Bearer`。应用级密钥随客户端分发，不是用户凭据（用户身份在 session 里）。
+// Loomy 2.0.2 的传输层：两个域两套认证，**别混**。
+// `loomy.xunfei.cn/api/workspace/*` 用 cookie（账号、积分、登录），
+// `loomyad.xunfei.cn/api/v1/*` 用 `Authorization: Bearer <model session>`（对话、模型）。
+// model session 是 cookie 派生出来的短票据，过期用 cookie 再换一张——这是 2.0.2 才有的机制。
+// 协议事实见 `private/docs/protocols/loomy-2.0.md`。
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
-import type { AccountProfile } from '../../types.ts';
+import type { Account } from '../../types.ts';
+import { usableCredential } from '../../core/accounts.ts';
 import { credentialExpired } from '../../shared/credential-error.ts';
-import { generateAccountHeaders } from './sign.ts';
+import { UpstreamError, retryAfterAt } from '../../shared/upstream-error.ts';
+import { STATE_DIR } from '../../shared/paths.ts';
+import {
+  MODEL_BASE,
+  TIMEOUT_MS,
+  WORKSPACE_BASE,
+  applySetCookies,
+  clientHeader,
+  deviceIdOf,
+  formatCookieHeader,
+} from './protocol.ts';
 
-/** 账号服务 base。客户端 `loadEnvConfig` 的默认值是 accounttest，生产 `.env.prod` 覆盖成这个。 */
-export const ACCOUNT_BASE = 'https://account.xfinfr.com';
-/** 对话 / 模型 / 余额的统一入口。客户端 `_applyManagedProviderRuntimeConfig` 在积分网关后拼 `/api/v1`。 */
-export const API_BASE = 'https://loomyad.xunfei.cn/api/v1';
-/** 积分网关（余额走它下面的 `/api/v1/points/...`，和 API_BASE 同源）。 */
-export const POINTS_BASE = 'https://loomyad.xunfei.cn';
+/** 客户端版本：`X-Loomy-Client` 用它。值由通道声明，经 `configureIdentity()` 注入。 */
+export let CLIENT_VERSION = '';
 
-/** 应用级密钥（随客户端分发，见文件头）。 */
-const APP_ID = 'GM3LOOMY';
-const ACCESS_KEY_ID = '2thryby66wxi53sk';
-const ACCESS_KEY_SECRET = 'zsak6eadrbawz683wf5r3m2snrwj868r';
-
-/** 客户端版本：`loomy-version` 头 + 通道 identity 都用它。 */
-/** 桌面端 `package.json` 的 `version`。**值由通道声明**（`loomyChannel.identity.clientVersion`），经 `configureIdentity()` 注入。 */
-export let LOOMY_VERSION = '';
-
-/** 启动时由通道把自述身份注入进来。 */
-export function configureIdentity(clientVersion: string): void {
-  if (clientVersion) LOOMY_VERSION = clientVersion;
+export function configureIdentity(version: string): void {
+  if (version) CLIENT_VERSION = version;
 }
 
-/** 桌面端更新源（`electron-updater` 的 `latest.yml`）。 */
-/** 所有出站请求的超时。上游挂起时无限等待会让整个通道卡死，必须每个 fetch 都带。 */
-export const TIMEOUT_MS = 20_000;
-
-const UPDATE_FEED = 'https://static-res.xfinfr.com/loomy/win';
-
-/** 读 `latest.yml` 拿最新版本号。 */
-export async function fetchIdentity(): Promise<string> {
-  const response = await fetch(`${UPDATE_FEED}/latest.yml`, { signal: AbortSignal.timeout(TIMEOUT_MS) });
-  if (!response.ok) throw new Error(`版本文件 HTTP ${response.status}`);
-  const text = await response.text();
-  const match = /^version:\s*(\S+)/m.exec(text);
-  if (!match) throw new Error('latest.yml 里没有 version 字段');
-  return match[1];
-}
-
-/** 客户端 `_makeBase()` 的固定字段。`ua` 里写死 macOS 是客户端自己的 bug，照抄以对齐指纹。 */
-const UA = 'Loomy|Desktop|Electron|macOS';
-
-/** session 名义有效期（毫秒）。客户端在 checkCode 里对服务端声明 `expire: 14*24*3600` 秒。 */
-export const SESSION_TTL_MS = 14 * 24 * 3600 * 1000;
+/** model session 的续期余量。官方口径：缓存复用要求 `expiresAt > now + 30s`。 */
+const SESSION_SKEW_MS = 30_000;
 
 let logSink: any = null;
 export function setLogger(fn: any) {
@@ -60,164 +41,291 @@ function log(...args: unknown[]) {
   if (logSink) logSink(`[loomy-auth] ${args.join(' ')}`);
 }
 
-/** Loomy 凭据。session 是唯一令牌，没有 refresh。 */
+/** Loomy 凭据。cookie 是长期的那一半，session 是它派生出来的短票据。 */
 export interface LoomyCredential {
-  session: string;
+  /** `loomy.xunfei.cn` 下的 cookie 罐。**长期凭据**，过期只能重新登录。 */
+  cookies: Record<string, string>;
   userId: string;
   phone: string;
-  /** 登录时刻 + 14 天（服务端声明的有效期）。用于 `usableCredential` 的本地过期判断。 */
+  /** model session（Bearer）。用 cookie 换，可反复换。 */
+  session: string;
+  /** session 过期时间（毫秒）。`usableCredential` 按它判断要不要换。 */
   expiresAt: number;
-  source: string;
+  /** 设备 id：登录时生成一次，之后不变（换 id 等于换设备）。 */
+  deviceId: string;
+  source: 'desktop-authorize' | 'cookie-import';
+}
+
+const UA_HEADERS = {
+  Accept: 'application/json',
+};
+
+function baseHeaders(cookies: Record<string, string> | undefined, method: string, withOrigin: boolean): Record<string, string> {
+  const headers: Record<string, string> = { ...UA_HEADERS, ...clientHeader(CLIENT_VERSION) };
+  const cookie = formatCookieHeader(cookies);
+  if (cookie) headers.Cookie = cookie;
+  // 官方只在**工作区**的非 GET 上带 Origin（`createWorkspaceFetch`）；登录三步不带。
+  if (withOrigin && method !== 'GET' && method !== 'HEAD') headers.Origin = WORKSPACE_BASE;
+  return headers;
+}
+
+export interface WorkspaceReply {
+  data: any;
+  doc: any;
+  /** 合并 `Set-Cookie` 之后的罐，调用方负责写回凭据。 */
+  cookies: Record<string, string>;
 }
 
 /**
- * 无刷新机制：session 到期只能重新短信登录。**必须是 `permanent`**——抛裸 Error 会被上层包成 502，
- * 而 502 不改账号状态，过期的号就永远显示「就绪」，用户只看到「所有模型都报错」。
+ * 工作区请求。失败按语义抛：401/`UNAUTHENTICATED` → 凭据永久失效；429 → 透传退避；
+ * 其余 → 502（不动账号状态）。
+ *
+ * `scope` 选 `desktop` 时走 `/api/auth/desktop/*`（登录三步不在 `/api/workspace` 下）。
  */
-export async function refreshLoomyCredential(_credential: LoomyCredential): Promise<LoomyCredential> {
-  throw credentialExpired('Loomy 会话没有 refresh token，到期后请重新登录');
-}
+export async function workspaceCall(
+  path: string,
+  options: {
+    method?: string;
+    body?: unknown;
+    cookies?: Record<string, string>;
+    scope?: 'workspace' | 'desktop';
+    signal?: AbortSignal;
+  } = {},
+): Promise<WorkspaceReply> {
+  const method = (options.method ?? 'GET').toUpperCase();
+  const prefix = options.scope === 'desktop' ? `${WORKSPACE_BASE}/api/auth/desktop` : `${WORKSPACE_BASE}/api/workspace`;
+  const url = `${prefix}/${path}`;
+  const headers: Record<string, string> = { ...baseHeaders(options.cookies, method, options.scope !== 'desktop') };
+  if (options.body !== undefined) headers['Content-Type'] = 'application/json';
 
-/** `_makeBase()` 的同形结构：账号服务每个请求体都带它。 */
-function makeBase() {
-  return {
-    appid: APP_ID,
-    modelid: 'Web',
-    version: '1.0.0',
-    devid: 'web',
-    ua: UA,
-    traceid: crypto.randomUUID().replace(/-/g, ''),
-  };
-}
-
-/** 账号服务的通用响应信封：`{ code, desc, data }`，成功时 `code === '000000'`。 */
-async function accountRequest(path: string, param: Record<string, unknown>): Promise<any> {
-  const body = JSON.stringify({ base: makeBase(), param });
-  const headers = generateAccountHeaders({
-    accessKeyId: ACCESS_KEY_ID,
-    accessKeySecret: ACCESS_KEY_SECRET,
-    method: 'POST',
-    path,
-    body,
-  });
-  let response;
+  const timeout = AbortSignal.timeout(TIMEOUT_MS);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  let response: Response;
   try {
-    response = await fetch(`${ACCOUNT_BASE}${path}`, {
-      method: 'POST',
+    response = await fetch(url, {
+      method,
       headers,
-      body,
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      redirect: 'error',
+      cache: 'no-store',
+      signal,
     });
   } catch (error: any) {
-    throw new Error(`Loomy 账号服务网络错误（${path}）：${error.message}`);
+    throw new Error(`Loomy 工作区网络错误（${path}）：${error.message}`);
   }
+
+  const cookies = applySetCookies(options.cookies ?? {}, response.headers.getSetCookie?.() ?? []);
   const text = await response.text();
-  let doc;
+  let doc: any = null;
   try {
-    doc = JSON.parse(text);
+    doc = text ? JSON.parse(text) : {};
   } catch {
-    throw new Error(`Loomy 账号服务返回非 JSON（HTTP ${response.status}）：${text.slice(0, 200)}`);
+    throw new Error(`Loomy 工作区返回非 JSON（HTTP ${response.status}，${path}）：${text.slice(0, 200)}`);
   }
-  if (!response.ok) throw new Error(`Loomy 账号服务 HTTP ${response.status}（${path}）：${doc?.desc || text.slice(0, 160)}`);
-  if (doc?.code && doc.code !== '000000') {
-    throw new Error(`Loomy 账号服务业务错误（${path}）${doc.code}：${doc.desc || doc.message || '未知错误'}`);
+
+  if (response.status === 401 || doc?.code === 'UNAUTHENTICATED') {
+    throw credentialExpired(doc?.error || doc?.code || doc?.message || 'Loomy 登录已失效，请重新登录');
   }
-  return doc;
+  if (response.status === 429) {
+    throw new UpstreamError(429, `Loomy 工作区限流（${path}）`, {
+      code: 'loomy_rate_limited',
+      retryAt: retryAfterAt(response.headers.get('retry-after')),
+    });
+  }
+  if (!response.ok || doc?.success === false) {
+    const message = String(doc?.error || doc?.message || text.slice(0, 200) || `HTTP ${response.status}`);
+    throw new UpstreamError(502, `Loomy 工作区错误（${path}）：${doc?.code ? `${doc.code} ` : ''}${message}`, {
+      code: doc?.code ? `loomy_${doc.code}` : 'loomy_workspace',
+    });
+  }
+
+  return { data: doc?.data, doc, cookies };
 }
 
-/**
- * ① 发短信验证码，返回 `msgid`（② 校验时要用）。手机号先在本地按 `/^1[3-9]\d{9}$/` 校验，
- * 错误提前报，别让服务端给一句笼统的失败。
- */
-export async function sendSmsCode(phone: string): Promise<string> {
-  if (!/^1[3-9]\d{9}$/.test(phone)) {
-    throw new Error('手机号格式不正确（中国大陆 11 位，1 开头）');
-  }
-  const doc = await accountRequest('/login/phone/sendMsgCode', {
-    ccode: '86',
-    phone,
-    expire: 300,
-  });
-  const msgid = doc?.data?.msgid;
-  if (typeof msgid !== 'string' || msgid === '') {
-    throw new Error(`发短信失败：${doc?.desc || '服务端未返回 msgid'}`);
-  }
-  log(`短信验证码已发送（${phone.slice(0, 3)}****${phone.slice(-4)}），msgid=${msgid.slice(0, 8)}…`);
-  return msgid;
-}
-
-/** ② 校验验证码，换 session + userid。 */
-export async function verifySmsCode(phone: string, code: string, msgid: string): Promise<{ session: string; userId: string; phone: string }> {
-  const doc = await accountRequest('/login/phone/checkCode', {
-    ccode: '86',
-    phone,
-    mcode: code,
-    msgid,
-    expire: 14 * 24 * 3600,
-  });
-  const data = doc?.data || {};
-  const session = typeof data.session === 'string' ? data.session : '';
-  const userId = typeof data.userid === 'string' ? data.userid : '';
-  if (!session || !userId) {
-    throw new Error(`验证码校验失败：${doc?.desc || '服务端未返回 session/userid'}`);
-  }
-  return { session, userId, phone };
-}
-
-/**
- * ③ 用 session 取账号信息（昵称、手机号）。登录后拿昵称当账号默认 label；
- * 失败不致命（登录本身已成功，只是少个名字）。
- */
-export async function fetchUserInfo(session: string): Promise<AccountProfile | null> {
-  try {
-    const doc = await accountRequest('/userinfo/query/baseInfo', { session });
-    const data = doc?.data || {};
-    return {
-      uid: typeof data.userid === 'string' ? data.userid : '',
-      username: typeof data.nickname === 'string' && data.nickname !== '' ? data.nickname : '',
-    };
-  } catch (error: any) {
-    log(`取账号信息失败（不影响登录）：${error.message}`);
-    return null;
-  }
-}
-
-/**
- * 让上游注销这条 session。**只管上游、不碰本地账号**——删凭据从来不是登出。
- * 上游接口 `POST /login/account/logout`（客户端 `logout()` 还原）；session 失效时它自己也回
- * `100002`，这里同样当作「已经登出」放行，别把删账号做成「先要上游承认才删」。
- */
-export async function logoutSession(session: string): Promise<void> {
-  if (!session) return;
-  try {
-    await accountRequest('/login/account/logout', { session });
-  } catch (error: any) {
-    // session 已失效时上游回 100002 / 020002，那正是「已经登出」——放行，别把删账号
-    // 做成「先要上游承认才删」。其它错误（网络、签名）照抛，让调用方知道没登出成。
-    if (/100002|020002/.test(String(error?.message || ''))) return;
-    throw error;
-  }
-}
-
-/**
- * 生成 W3C traceparent。**对话必须带它**：实测 Loomy iModel 缺 traceparent 时
- * `/chat/completions` 会挂死直到超时。模型 / 余额接口则不需要。
- */
-export function generateTraceparent(): string {
-  return `00-${crypto.randomBytes(16).toString('hex')}-${crypto.randomBytes(8).toString('hex')}-01`;
-}
-
-/**
- * 对话 / 模型 / 余额共用的请求头。客户端 `useSessionAuth` 时**同时**带 `Authorization: Bearer <session>`
- * 和 `token: <session>`（兼容 Loomy iModel 两种入参），两个都别漏。
- */
-export function loomyApiHeaders(session: string, extra: Record<string, string> = {}): Record<string, string> {
+function modelHeaders(credential: LoomyCredential, extra: Record<string, string> = {}): Record<string, string> {
   return {
-    Accept: 'application/json',
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${session}`,
-    token: session,
-    'loomy-version': LOOMY_VERSION,
+    ...UA_HEADERS,
+    ...clientHeader(CLIENT_VERSION),
+    Authorization: `Bearer ${credential.session}`,
     ...extra,
   };
+}
+
+/** 模型域的原始请求。**不重试**——重试由 `callModelJson` 统一做，流式那边自己做。 */
+export async function modelFetch(
+  credential: LoomyCredential,
+  path: string,
+  options: { method?: string; body?: string | null; headers?: Record<string, string>; timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<Response> {
+  const method = (options.method ?? 'GET').toUpperCase();
+  const headers = modelHeaders(credential, options.headers ?? {});
+  if (options.body != null) headers['Content-Type'] = 'application/json';
+  const timeout = AbortSignal.timeout(options.timeoutMs ?? TIMEOUT_MS);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  try {
+    return await fetch(`${MODEL_BASE}/${path}`, {
+      method,
+      headers,
+      body: options.body ?? undefined,
+      redirect: 'error',
+      cache: 'no-store',
+      signal,
+    });
+  } catch (error: any) {
+    throw new UpstreamError(502, `Loomy 上游网络错误（${path}）：${error.message}`, { code: 'loomy_transport' });
+  }
+}
+
+/**
+ * 模型域的 JSON 请求。401 时换一张 session **重放一次**（官方 `fetchCatalog` 就是这个行为），
+ * 仍失败才判凭据失效。
+ */
+export async function callModelJson(
+  account: Account,
+  path: string,
+  options: { method?: string; body?: unknown; signal?: AbortSignal } = {},
+): Promise<any> {
+  const send = async (credential: LoomyCredential) =>
+    modelFetch(credential, path, {
+      method: options.method,
+      body: options.body === undefined ? null : JSON.stringify(options.body),
+      signal: options.signal,
+    });
+
+  let credential: LoomyCredential = await usableCredential(account, refreshLoomyCredential, { skewMs: SESSION_SKEW_MS });
+  let response = await send(credential);
+  if (response.status === 401) {
+    log(`${account.id} 模型域 401，换一张 session 重放一次`);
+    credential = await usableCredential(account, refreshLoomyCredential, { skewMs: SESSION_SKEW_MS, forceRefresh: true });
+    response = await send(credential);
+  }
+
+  const text = await response.text();
+  let doc: any = null;
+  try {
+    doc = text ? JSON.parse(text) : {};
+  } catch {
+    if (response.ok) throw new Error(`Loomy /${path} 返回非 JSON：${text.slice(0, 200)}`);
+    throw new UpstreamError(response.status, `Loomy /${path} HTTP ${response.status}：${text.slice(0, 200)}`, {
+      code: `loomy_${response.status}`,
+    });
+  }
+
+  // **HTTP 200 也可能是错误**：`/api/v1/*` 把业务错误放在 body 的 `code` 里。
+  const code = typeof doc?.code === 'string' ? doc.code : '';
+  if (response.status === 401 || code === '100002' || code === '020002') {
+    throw credentialExpired(`Loomy 会话已失效（${code || 'HTTP 401'}），请重新登录`);
+  }
+  if (response.status === 429) {
+    throw new UpstreamError(429, `Loomy 限流（/${path}）`, {
+      code: 'loomy_rate_limited',
+      retryAt: retryAfterAt(response.headers.get('retry-after')),
+    });
+  }
+  if (!response.ok || (code !== '' && code !== '000000')) {
+    const message = String(doc?.desc || doc?.message || text.slice(0, 200) || `HTTP ${response.status}`);
+    throw new UpstreamError(502, `Loomy /${path} 错误：${code ? `${code} ` : ''}${message}`, {
+      code: code ? `loomy_${code}` : `loomy_${response.status}`,
+    });
+  }
+  return doc?.data ?? doc;
+}
+
+/**
+ * 用 cookie 换一张 model session。**这是唯一的续期入口**：session 过期不再意味着重新登录，
+ * 只要 cookie 还在就能一直换。换不到才是真的要重登。
+ */
+export async function refreshLoomyCredential(credential: LoomyCredential): Promise<LoomyCredential> {
+  if (!credential || !credential.cookies || Object.keys(credential.cookies).length === 0) {
+    throw credentialExpired('Loomy 缺少登录 cookie，无法换取会话，请重新登录');
+  }
+  const reply = await workspaceCall('auth/model-session', {
+    method: 'POST',
+    body: {},
+    cookies: credential.cookies,
+  });
+  const data = reply.data ?? {};
+  const session = typeof data.session === 'string' ? data.session : '';
+  const expiresAt = Number(data.expiresAt);
+  if (!session || session.length > 4096 || !Number.isFinite(expiresAt)) {
+    throw credentialExpired('Loomy 没返回有效的 model session，请重新登录');
+  }
+  if (expiresAt <= Date.now() + SESSION_SKEW_MS) {
+    throw credentialExpired('Loomy 返回的 model session 已过期，请重新登录');
+  }
+  // 串号看着像「换成功了」，实际之后每个请求都会带着别人的身份——必须当场拦。
+  if (typeof data.userId === 'string' && credential.userId && data.userId !== credential.userId) {
+    throw credentialExpired('Loomy 会话换了账号（串号），请重新登录');
+  }
+  log(`${credential.userId || '?'} 换到新 session，${Math.round((expiresAt - Date.now()) / 1000)}s 后过期`);
+  return { ...credential, cookies: reply.cookies, session, expiresAt };
+}
+
+/** 读当前登录用户。cookie 失效会抛 `permanent`。 */
+export async function fetchMe(credential: LoomyCredential): Promise<{ uid: string; username: string; phone: string }> {
+  const reply = await workspaceCall('auth/me', { cookies: credential.cookies });
+  const data = reply.data ?? {};
+  if (!data || typeof data.userId !== 'string' || data.userId === '') {
+    throw credentialExpired('Loomy 没有返回有效的用户信息，请重新登录');
+  }
+  return {
+    uid: data.userId,
+    username: typeof data.nickname === 'string' ? data.nickname : '',
+    phone: typeof data.phone === 'string' ? data.phone : '',
+  };
+}
+
+/** 手机号脱敏，只用来当账号默认名字。 */
+export function maskPhone(phone: string): string {
+  const digits = String(phone || '').replace(/\D/g, '');
+  return digits.length === 11 ? `${digits.slice(0, 3)}****${digits.slice(-4)}` : '';
+}
+
+/**
+ * 让上游注销这条会话。**只管上游、不碰本地账号**——删凭据从来不是登出。
+ * 远端失败只记日志：官方 `logout()` 也只是 `console.warn` 后继续清本地。
+ */
+export async function logoutSession(credential: LoomyCredential): Promise<void> {
+  if (!credential?.cookies || Object.keys(credential.cookies).length === 0) return;
+  try {
+    await workspaceCall('auth/logout', { method: 'POST', body: {}, cookies: credential.cookies });
+  } catch (error: any) {
+    log(`远端注销未完成（本地照删）：${error?.message || error}`);
+  }
+}
+
+/** 版本源：`desktop/release`（匿名可用），比 `latest.yml` 新——后者会滞后一个版本。 */
+export async function fetchIdentity(): Promise<string> {
+  const url = `${WORKSPACE_BASE}/api/workspace/desktop/release?platform=windows&version=${encodeURIComponent(CLIENT_VERSION || '0.0.0')}`;
+  const response = await fetch(url, { headers: UA_HEADERS, signal: AbortSignal.timeout(TIMEOUT_MS) });
+  if (!response.ok) throw new Error(`版本接口 HTTP ${response.status}`);
+  const doc: any = await response.json().catch(() => null);
+  const version = String(doc?.data?.version ?? '');
+  if (/^\d+\.\d+\.\d+/.test(version)) return version;
+  // 已经是最新时接口只回 `hasUpdate:false`、`version:""`。这不是失败，回当前值即可，
+  // 否则每天都被当成「查不到」、`/api/health` 永远显示 `cached`。
+  if (doc?.data?.hasUpdate === false && CLIENT_VERSION !== '') return CLIENT_VERSION;
+  throw new Error('版本接口没返回 version');
+}
+
+/**
+ * 网关这台机器的设备 id：**落盘一次、永不变**。换 id 等于换设备，上游会把风险分重新算。
+ * 它不是你那台 PC 的指纹——网关就是另一台机器，这一点不做伪装。
+ */
+export function stableDeviceId(): string {
+  const file = path.join(STATE_DIR, 'loomy-device.json');
+  try {
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (typeof saved?.deviceId === 'string' && /^desktop-machine-[0-9a-f]{32}$/.test(saved.deviceId)) return saved.deviceId;
+  } catch {
+    /* 没存过或坏了就重生成 */
+  }
+  const deviceId = deviceIdOf(crypto.randomUUID());
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ deviceId }), 'utf8');
+  } catch (error: any) {
+    log(`设备 id 写盘失败（本次仍可用，但下次登录会换 id）：${error?.message || error}`);
+  }
+  return deviceId;
 }

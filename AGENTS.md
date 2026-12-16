@@ -95,7 +95,7 @@
 - 源码是 **TypeScript，无构建步骤**：`node src/index.ts` 直接跑（Node 22.18+ 原生剥离类型）。`.ts` 即产物，改完重启进程即可。
 - **不能写** `enum` / `namespace` / 构造器参数属性 / 装饰器——剥离器做不了，会直接 `SyntaxError`。
 - 类型检查：`npm run check`（`tsc --noEmit`），**0 error 才算过**。
-- **`npm test` 必须过（21 套全跑，一条命令）**。改哪一块跑哪几套：
+- **`npm test` 必须过（22 套全跑，一条命令）**。改哪一块跑哪几套：
 
   | 改什么 | 跑什么 |
   |---|---|
@@ -113,6 +113,7 @@
   | 签到开关 | `test:checkin-switch` |
   | 路由边界 / `/v1/*` 只认 Bearer | `test:routes` |
   | 豆包风控码判定 | `test:doubao` |
+  | Loomy 报文/目录/余额归一（cookie、深链回调、字段兜底） | `test:loomy` |
   | 前端页面 / 静态资源 | `test:http` + `npm run check:web` |
 
   **这几套钉的都是「不会报错、只会让数字悄悄错」的地方**（细节在各自文件头注释里）：

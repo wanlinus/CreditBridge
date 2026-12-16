@@ -28,12 +28,25 @@ channel.configure?.({ log: console.log, config: (await import('./config.ts')).co
 
 console.log(`开始登录通道：${channel.id}（${channel.label}）`);
 
-// 表单式登录（Loomy 短信验证码）没有浏览器回调，改用终端读输入兜底。URL 式登录不用 onPrompt，传入也无妨。
+// 表单式登录（Loomy 选登录方式 / 粘贴 cookie）用终端读输入兜底；带 `options` 的提示会把选项列出来，
+// 输入序号或值都行。URL 式登录也顺手把授权链接打到屏幕上（CLI 里没法开窗口）。
 const readline = (await import('node:readline')).createInterface({ input: process.stdin, output: process.stdout });
 const onPrompt = (prompt: any) =>
-  new Promise<string>((resolve) => readline.question(`${prompt.label}：`, (answer: string) => resolve(answer)));
+  new Promise<string>((resolve) => {
+    const options = Array.isArray(prompt.options) ? prompt.options : [];
+    options.forEach((option: any, index: number) =>
+      console.log(`  ${index + 1}. ${option.label}${option.hint ? ` —— ${option.hint}` : ''}`),
+    );
+    readline.question(`${prompt.label}：`, (answer: string) => {
+      const picked = options[Number(answer) - 1];
+      resolve(picked ? picked.value : answer);
+    });
+  });
 
-const result = await channel.login({ onPrompt });
+const result = await channel.login({
+  onPrompt,
+  onUrl: (url: string) => console.log(`\n请在浏览器里打开这个地址完成授权：\n${url}`),
+});
 readline.close();
 const account = materializeAccount(channel, result);
 

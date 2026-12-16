@@ -285,7 +285,7 @@ Copy-Item .\lib\index.js  $dst\index.js  -Force   # 要重启 DSH 才重新监�
 | 保存成功但 DSH 里没有模型 | 还没重启 DSH（`models:` 是启动时读的），或同步那一步失败 | 看面板下方的同步状态和 `plugin-host.log`；手动 `curl.exe -X POST 127.0.0.1:7802/model-sync` |
 | 改完 `lib/index.js` 没反应 | host 半边只在 DSH 启动时求值一次 | 同步到 `node_modules\cb-dsh\lib\` 并**重启 DSH**，用哈希确认 |
 | 网关加/删模型后 DSH 列表没变 | 同步没跑或对不上 profile 里的 `baseURL` | `GET 127.0.0.1:7802/model-sync` 看上次结果；写坏了有 `.bak-model-sync-*` 可回滚 |
-| 上下文窗口/思考强度改不了 | 网关 `/models` 页才是设置入口（插件里已经没有 ⚙） | 在网关 `/models` 页那一列改；没实现 `catalogOf()` 的通道（Qoder / Loomy）没有可选档位表，上下文窗口是自由填的数字框 |
+| 上下文窗口/思考强度改不了 | 网关 `/models` 页才是设置入口（插件里已经没有 ⚙） | 在网关 `/models` 页那一列改；没实现 `catalogOf()` 的通道（Qoder）没有可选档位表，上下文窗口是自由填的数字框 |
 | 改完上下文窗口没生效 | profile 只在 DSH 启动时读一次 | 重启 DSH。思考档不用重启——那是网关在请求处注入的 |
 | 徽标显示「离线」但网关是好的 | 那轮 `/api/accounts/<id>/badge`（徽标轮询）或门禁用的 `/api/health` 失败（key 无效、账号被删、模型 id 里没有账号段） | 看 `plugin-probe.log` 的 `fetch-error`；单次失败保留最后一次数字，60 秒后自动重试 |
 | 面板里没有新通道 | 网关注册表没登记，或 `/api/health` 的 `channels` 没带回 | 确认 `src/channels/index.ts` 加了那一行，然后在开发机重跑 `.\cb-gateway\scripts\deploy.ps1`；插件侧不需要改代码 |

@@ -72,6 +72,10 @@ export interface CatalogModel {
   lengths?: { default?: number; options: number[] };
   supportsImages: boolean;
   supportsReasoning: boolean;
+  /** 上游按 token 计的积分价（每百万 token）。拿不到价格时缺省。 */
+  pointsPerMillionTokens?: { input: number; output: number; cached: number };
+  /** 上游标了「免费」。缺省 = 不知道。 */
+  isFree?: boolean;
   reasoning?: unknown;
 }
 

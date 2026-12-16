@@ -1,14 +1,17 @@
-// Loomy 额度（积分余额）。余额接口 `GET /api/v1/points/records?pageNo=1&pageSize=1&recordType=all`，
-// 可用积分是 `data.balance` + `data.dailyBalance` 两个池之和——**只取 `balance` 会让徽标少显示四成
-// 而且不报任何错**（实测 balance=5500、dailyBalance=3595、availableBalance=9095）。
-// 没有套餐/到期概念；每日收益挂在「宠物打工」上、按对话轮次发奖，所以本通道没有签到。
+// Loomy 额度（积分余额）。2.0.2 挪到工作区接口，cookie 认证：
+//   `auth/points-summary` → 个人 `{permanent, daily, dailyCheckIn}` / 团队另一套字段
+//   `points/usage?timezone=Asia/Shanghai` → `current` 就是「今日已用」
+// **字段改名是硬伤**：只读 `balance` 会少显示四成且不报错（0.9.39 踩过 5500 vs 9095）。
+// 没有「总额度」概念，`limit` 留 `null`；每日池 0 点重置，所以「累计已用」不成立。
 
-import type { Account, Credits } from '../../types.ts';
+import type { Account, Credits, UsagePackage } from '../../types.ts';
 import { usableCredential } from '../../core/accounts.ts';
-import { localDate } from '../../shared/clock.ts';
-import { POINTS_BASE, TIMEOUT_MS, loomyApiHeaders, refreshLoomyCredential } from './auth.ts';
+import { normalizeSummary, todayUsedOf } from './protocol.ts';
+import { refreshLoomyCredential, workspaceCall } from './auth.ts';
 
-const RECORDS_PATH = '/api/v1/points/records';
+const SESSION_SKEW_MS = 30_000;
+/** 官方固定北京时间算「今天」，不看系统时区。容器里 `TZ=UTC` 时按本地算会差一天。 */
+const TIMEZONE = 'Asia/Shanghai';
 
 let logSink: any = null;
 export function setUsageLogger(fn: any) {
@@ -18,81 +21,51 @@ function log(...args: unknown[]) {
   if (logSink) logSink(`[loomy-usage] ${args.join(' ')}`);
 }
 
-/** 拉一次余额。 */
 export async function getCredits(account: Account): Promise<Credits> {
-  const credential = await usableCredential(account, refreshLoomyCredential);
-  // `pageSize` 从 1 提到 100：这个接口同时回余额和流水，一次请求把「今日已用」也算出来。
-  const url = `${POINTS_BASE}${RECORDS_PATH}?pageNo=1&pageSize=100&recordType=all`;
-  const response = await fetch(url, {
-    headers: loomyApiHeaders(credential.session),
-    signal: AbortSignal.timeout(TIMEOUT_MS),
-  });
-  const text = await response.text();
-  let doc;
-  try {
-    doc = JSON.parse(text);
-  } catch {
-    throw new Error(`Loomy 余额接口返回非 JSON（HTTP ${response.status}）：${text.slice(0, 200)}`);
-  }
-  if (!response.ok) throw new Error(`Loomy 余额接口 HTTP ${response.status}：${doc?.desc || text.slice(0, 200)}`);
+  const credential = await usableCredential(account, refreshLoomyCredential, { skewMs: SESSION_SKEW_MS });
+  const summaryReply = await workspaceCall('auth/points-summary', { cookies: credential.cookies });
+  const summary = normalizeSummary(summaryReply.data);
 
-  // 形状是 `{ code, desc, data: { balance, dailyBalance, availableBalance, list } }`。少读一层会拿到
-  // undefined（`Number(undefined)` 是 NaN），余额接口就永远报错。但也**同时认扁平形状**：
-  // 上游换个封装层我们没法预知，而余额读不到会让整个徽标显示「—」，比多一个 `??` 贵得多。
-  const payload = doc?.data && typeof doc.data === 'object' ? doc.data : {};
-  const node = payload.data && typeof payload.data === 'object' ? payload.data : payload;
-
-  // 三层回退取「可用积分」：`availableBalance` → `balance + dailyBalance` → `balance`。
-  // `balance` 只是长期池，单独用它少显示四成（见文件头）。
-  const balance = Number(node.balance);
-  const dailyBalance = Number(node.dailyBalance);
-  const availableBalance = Number(node.availableBalance);
-  const usable = Number.isFinite(availableBalance)
-    ? availableBalance
-    : Number.isFinite(balance) && Number.isFinite(dailyBalance)
-      ? balance + dailyBalance
-      : balance;
-  if (!Number.isFinite(usable)) {
-    throw new Error(`Loomy 余额接口没返回有效 balance：${text.slice(0, 200)}`);
+  let used: number | null = null;
+  if (summary.team) {
+    // 限额关掉时 `dailyConsumedPoints` 才是真正的「今天花了多少」，不能跟着一起丢。
+    used = summary.team.dailyConsumedPoints;
+  } else {
+    // 今日已用单开一个请求。拿不到就不给这一行（`packages` 是可选的），
+    // 而不是写 `used: 0`——「不知道」和「今天没花」在界面上长得一样，数字却是错的。
+    try {
+      const usage = await workspaceCall(`points/usage?timezone=${TIMEZONE}`, { cookies: credential.cookies });
+      used = todayUsedOf(usage.data);
+    } catch (error: any) {
+      log(`${account.id} 今日已用拉取失败（不影响余额）：${error?.message || error}`);
+    }
   }
 
-  /*
-   * 「今日已用」：把今天从**当日池**扣掉的分数加起来。Loomy 的当日池每天 0 点重置为 5000，
-   * 所以「累计已用」这个概念对它不成立。判据用 `dailyCycleDate`（只有当日池的流水带它）而不是
-   * `direction`，长期池的扣分记录正好被排除。
-   * **局限**：只统计这一页（100 条），一天扣超过 100 次的极端情况会少算。
-   */
-  const list = Array.isArray(node.list) ? node.list : [];
-  const today = localDate();
-  let usedToday = 0;
-  for (const item of list) {
-    if (!item || item.dailyCycleDate !== today) continue;
-    if (item.direction !== 'debit') continue;
-    const points = Number(item.pointsActual);
-    if (Number.isFinite(points)) usedToday += points;
+  const packages: UsagePackage[] = [];
+  if (summary.team && used !== null) {
+    const limit = summary.team.dailyLimitEnabled ? summary.team.dailyLimitPoints : null;
+    packages.push({ name: '团队每日额度', limit, used, expireAt: null });
+  } else if (!summary.team && used !== null) {    packages.push({ name: '今日积分', limit: null, used, expireAt: null });
   }
 
-  log(`${account.id} 可用 ${usable}（长期 ${balance} + 当日 ${dailyBalance}），今日已用 ${usedToday}`);
+  const daily = summary.dailyCheckIn
+    ? { status: summary.dailyCheckIn.status, amount: summary.dailyCheckIn.amount, businessDate: summary.dailyCheckIn.businessDate, resetsAt: summary.dailyCheckIn.resetsAt }
+    : null;
+
+  log(
+    `${account.id} 可用 ${summary.totalRemain}` +
+      (summary.team ? `（团队 ${summary.team.currentBalance}）` : `（长期 ${summary.permanent} + 当日 ${summary.daily}）`) +
+      `，今日已用 ${used ?? '—'}`,
+  );
 
   return {
     provider: account.channelId,
     supported: true,
-    totalRemain: usable,
-    /*
-     * **Loomy 没有「总额度」这个概念，所以不硬造一个。** 硬凑 `limit = 剩余 + 今日已用`
-     * 只在「当日池刚重置」时成立：一旦用完（剩余 0），算出来 `limit = 0 + 1011 = 1011`，
-     * 看着像「总共给 1011、用完了」，真相是「今天给过 5000、用掉 1011、还剩 0」。
-     * 所以 `limit` 留 `null`（界面显示 `—`），只给 `used` 和 `totalRemain`。
-     */
-    packages: [
-      {
-        name: '今日积分',
-        // 显式给 `null` 而不是省略：省略会让类型检查以为漏了字段。
-        limit: null,
-        used: usedToday,
-        expireAt: null,
-      },
-    ],
+    totalRemain: summary.totalRemain,
+    // 拿不到「今日已用」时整段不给：宁缺一行，也不写一个看着像真的 0。
+    ...(packages.length > 0 ? { packages } : {}),
+    // 只读展示：领不领是客户端的事（要过极验 + 设备令牌），网关不代领。
+    dailyCheckIn: daily,
     account: {
       uid: credential.userId || account.profile?.uid,
       username: account.profile?.username || '',

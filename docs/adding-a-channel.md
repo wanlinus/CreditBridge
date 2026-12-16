@@ -48,7 +48,7 @@ cb-gateway/src/channels/index.ts    加一行 import + 一个数组项
 
 ### `index.ts` 长什么样
 
-照 `loomy/index.ts` 抄，它是最短的（65 行）。**下面这段是通过 `tsc --noEmit` 验证过的**
+照 `loomy/index.ts` 抄，它是最短的（80 行）。**下面这段是通过 `tsc --noEmit` 验证过的**
 （除了示例里没用 `account` 参数会报「未使用」，真实通道会用到）：
 
 ```ts
@@ -264,7 +264,7 @@ async login({ onUrl, onPrompt, signal }) {
 | 形态 | 用哪个回调 | 例子 |
 |---|---|---|
 | URL 授权（浏览器里点同意） | `onUrl(url)` | WorkBuddy / Trae / Qoder |
-| 向用户要输入（手机号、验证码） | `onPrompt(prompt)` | Loomy |
+| 向用户要输入（登录方式 / 粘贴 cookie / 粘贴回调链接） | `onPrompt(prompt)` | Loomy |
 
 `onPrompt` 会被调多次（手机号 → 验证码），每次返回的 promise 在用户提交后 resolve、
 取消登录时 reject（由登录任务层在 `signal` abort 时触发）。
@@ -280,7 +280,7 @@ async login({ onUrl, onPrompt, signal }) {
 ```bash
 cd cb-gateway
 npm run check     # tsc --noEmit，必须 0 error
-npm test          # 21 套全跑
+npm test          # 22 套全跑
 ```
 
 ### 硬编码自查（必做）
@@ -364,7 +364,7 @@ HTTP 层成功、业务层失败。必须解包看内层错误码。
 
 | 通道 | 行数 | 适合看什么 |
 |---|---|---|
-| `loomy/` | 约 830 | **最简单的完整实现**：标准 OpenAI 兼容上游、短信登录 |
+| `loomy/` | 约 1260 | **最完整的实现**：标准 OpenAI 兼容上游、cookie 换短时 session、浏览器授权 + 粘贴登录 |
 | `workbuddy/` | 约 1000 | 渠道短语改写、多账号目录缓存 |
 | `qoder/` | 约 1860 | 私有 SSE 分帧、wasm 现算签名、多账号隔离 |
 | `trae/` | 约 1880 | 请求体加密、设备号轮换、签到重试 |

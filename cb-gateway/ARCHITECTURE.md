@@ -1,6 +1,6 @@
 # 网关架构
 
-网关把 DSH 说的标准 OpenAI 协议，翻译成四家上游（WorkBuddy / Trae / Qoder / Loomy）的私有协议，用**指定账号**的额度付账。认证边界在进程内（Hono 中间件的一道闸），不是网络防火墙：绑 `0.0.0.0` 后同网段任何机器都能连 7801，闸只认凭据。部署、路由清单、排错见 `README.md`。
+网关把 DSH 说的标准 OpenAI 协议，翻译成五家上游（WorkBuddy / Trae / Qoder / Loomy / 豆包）的私有协议，用**指定账号**的额度付账。认证边界在进程内（Hono 中间件的一道闸），不是网络防火墙：绑 `0.0.0.0` 后同网段任何机器都能连 7801，闸只认凭据。部署、路由清单、排错见 `README.md`。
 
 v2 之后它只有一个对外入口：`/v1/*`（OpenAI 兼容）+ `/api/*` 和页面（管理台）。**没有通道前缀路由了**——通道只作为模型 id 的前半段存在。
 
@@ -91,7 +91,7 @@ v2 之后它只有一个对外入口：`/v1/*`（OpenAI 兼容）+ `/api/*` 和�
 | WorkBuddy | `wb` | ✅ | 纯 HTTP `/v2/chat/completions`（原样透传 OpenAI chunk） | `/v2/billing/*` | 网页授权（URL） |
 | Trae CN | `tr` | ✅ | 纯 HTTP（私有方言，需双向翻译） | `batch_get_detail_param` + 签到接口 | 网页授权（URL，**要环回回调**） |
 | Qoder | `qd` | ✅ | 纯 HTTP SSE（COSY 签名，外层包内层） | `/sash/*` | 设备码授权（一次） |
-| Loomy | `lo` | ✅ | 纯 HTTP `/api/v1/chat/completions`（原样透传） | `/api/v1/points/records` | **短信验证码表单**（`onPrompt`） |
+| Loomy | `lo` | ✅ | 纯 HTTP `/api/v1/chat/completions`（原样透传） | `auth/points-summary` + `points/usage` | **浏览器授权 + 粘贴 cookie**（`onPrompt`） |
 | 豆包 | `db` | ✅ | 纯 HTTP 自定义 SSE（`patch_op` 结构，需双向翻译） | `/alice/commerce/sale/subscription/quota/summary/` | **粘贴 cookie**（`onPrompt`） |
 
 **五个通道都是纯 HTTP，没有子进程。** Qoder 曾经要起常驻 CLI 子进程（对话靠它的登录态），
@@ -100,7 +100,7 @@ v2 之后它只有一个对外入口：`/v1/*`（OpenAI 兼容）+ `/api/*` 和�
 
 五个通道的文件集也一致：`auth` / `login` / `models` / `upstream` / `usage` / `index`。
 能力差异由 `typeof channel.x === 'function'` 自述（见 `core/channel-info.ts`）：
-**只有 Loomy 没有签到**（上游确实没这接口），其余四个都有。
+**只有 Loomy 没有签到**：上游的 `points/daily-check-in` 要过极验 4 + 设备令牌、而且必须在**前台窗口**完成，网关做不到也不该做——其余四个都能点一下领。
 
 豆包的签到是 2026-11-26 补上的：`POST /alice/ug/campaign/landing/checkin`，
 body 只有一个 `scene: 'pc_incentive_task_mvp_v3'`。**唯一门槛是 query 里的

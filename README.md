@@ -127,7 +127,7 @@ curl http://127.0.0.1:7801/v1/chat/completions \
 
 ### 签到
 
-四个通道有每日签到（Loomy 上游没有这个接口）。**账号登录一次之后就不用再管**：
+四个通道有每日签到（Loomy 的每日积分在客户端里要过「人机验证」，网关不代领）。**账号登录一次之后就不用再管**：
 网关跑在服务器上，默认每天 **10:05** 自动替所有账号签一次，失败按 10/30/60 分钟阶梯重试。
 
 - 在 `/accounts` 每行的「更多」里可以关掉某个号的自动签到
@@ -159,7 +159,7 @@ curl http://127.0.0.1:7801/v1/chat/completions \
 | **WorkBuddy** `workbuddy` | `wb` | `copilot.tencent.com` | 上游 `/v3/config` 实时目录 |
 | **Trae CN** `trae` | `tr` | `trae-api-cn.mchost.guru` | 服务端配置 `batch_get_detail_param` |
 | **Qoder** `qoder` | `qd` | `openapi.qoder.com.cn` | 上游 `/algo/api/v2/model/list` |
-| **Loomy** `loomy` | `lo` | `loomyad.xunfei.cn` | 上游 `/api/v1/models` |
+| **Loomy** `loomy` | `lo` | `loomyad.xunfei.cn` | 上游 `/api/v1/desktop/models` |
 | **豆包** `doubao` | `db` | `www.doubao.com` | 上游 `/alice/slot/action_bar_v3/brief_list` |
 
 五个都是纯 HTTP，没有子进程。
@@ -184,7 +184,7 @@ CreditBridge/
 │  │  └─ shared/                  paths · sse · 定价 · 可见性 · 网关凭据
 │  ├─ web/                       前端 SPA（Vue 3 + Vite）
 │  ├─ scripts/deploy.ps1         拉 GHCR 镜像 → 重建容器
-│  ├─ test/                      21 套，`npm test` 全跑
+│  ├─ test/                      22 套，`npm test` 全跑
 │  └─ data/                      凭据、账号、签到、用量、日志（明文 token，勿提交）
 ├─ cb-dsh/                       DSH 插件（host 半边 + client 半边）
 ├─ docs/                         添加通道指南等
@@ -225,7 +225,7 @@ pnpm --dir web build:only
 # 检查 + 测试
 npm run check        # tsc --noEmit，必须 0 error
 npm run check:web    # vue-tsc
-npm test             # 21 套，一条命令全跑
+npm test             # 22 套，一条命令全跑
 ```
 
 > **`npm test` 依赖 `web/dist`**：`test/e2e-http.mjs` 要验证静态资源能被托管。

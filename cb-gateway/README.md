@@ -7,7 +7,7 @@
 | `workbuddy` | `wb` | WorkBuddy | `copilot.tencent.com` | 上游 `/v3/config` 实时目录 |
 | `trae` | `tr` | Trae CN | `trae-api-cn.mchost.guru` | 服务端配置 `batch_get_detail_param` |
 | `qoder` | `qd` | Qoder | `openapi.qoder.com.cn`（额度/签到）+ COSY 签名的 HTTP SSE（对话） | 上游 `/algo/api/v2/model/list` |
-| `loomy` | `lo` | Loomy | `loomyad.xunfei.cn` | 上游 `/api/v1/models` |
+| `loomy` | `lo` | Loomy | `loomyad.xunfei.cn` | 上游 `/api/v1/desktop/models` |
 | `doubao` | `db` | 豆包 | `www.doubao.com` | 上游 `/alice/slot/action_bar_v3/brief_list` |
 
 **豆包这个通道有三点和其他四个不一样**，用之前要知道：
@@ -326,7 +326,7 @@ v4 迁库前的残留（`usage.jsonl`、`auth/`、`accounts/`、`state/checkin/`
 
 ```bash
 npm run check      # tsc --noEmit，0 error 才算过
-npm test           # 21 套全跑，不需要网关、不需要真上游
+npm test           # 22 套全跑，不需要网关、不需要真上游
 ```
 
 | 命令 | 查什么 |
