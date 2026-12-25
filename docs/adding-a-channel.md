@@ -280,7 +280,7 @@ async login({ onUrl, onPrompt, signal }) {
 ```bash
 cd cb-gateway
 npm run check     # tsc --noEmit，必须 0 error
-npm test          # 22 套全跑
+npm test          # 23 套全跑
 ```
 
 ### 硬编码自查（必做）

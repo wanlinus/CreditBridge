@@ -54,7 +54,7 @@ v2 之后它只有一个对外入口：`/v1/*`（OpenAI 兼容）+ `/api/*` 和�
 └──────────────────────────────────────────────────────────────────────────────┘
            │                    │                    │                   │
            ▼                    ▼                    ▼                   ▼
-   copilot.tencent.com   trae-api-cn          gateway/openapi        loomyad.xunfei.cn
+   copilot.tencent.com   api5-normal          gateway/openapi        loomyad.xunfei.cn
    + www.codebuddy.cn    .mchost.guru         .qoder.com.cn          + account.xfinfr.com
    （纯 HTTP）            （纯 HTTP）           （CLI + HTTP）          （纯 HTTP）
 ```
@@ -76,7 +76,7 @@ v2 之后它只有一个对外入口：`/v1/*`（OpenAI 兼容）+ `/api/*` 和�
   │                          （core/router.ts、core/accounts.ts）
   ├─ 适配器  channels/*       拿 account.credential 打上游，把回答翻译成 OpenAI 形状
   │                          不知道「这个通道挂了几个号」
-  └─ 上游    copilot.tencent.com / trae-api-cn / gateway.qoder.com.cn / loomyad.xunfei.cn
+  └─ 上游    copilot.tencent.com / api5-normal.mchost.guru / gateway.qoder.com.cn / loomyad.xunfei.cn
              loomyad.xunfei.cn
 ```
 
@@ -89,7 +89,7 @@ v2 之后它只有一个对外入口：`/v1/*`（OpenAI 兼容）+ `/api/*` 和�
 | 通道 | `idPrefix` | 多账号 | 对话怎么走 | 额度/签到 | 登录形态 |
 |---|---|---|---|---|---|
 | WorkBuddy | `wb` | ✅ | 纯 HTTP `/v2/chat/completions`（原样透传 OpenAI chunk） | `/v2/billing/*` | 网页授权（URL） |
-| Trae CN | `tr` | ✅ | 纯 HTTP（私有方言，需双向翻译） | `batch_get_detail_param` + 签到接口 | 网页授权（URL，**要环回回调**） |
+| Trae CN | `tr` | ✅ | 纯 HTTP `create_agent_task`（masticate 加密，私有 SSE 方言，需双向翻译） | `batch_get_detail_param` + 签到接口 | 网页授权（URL，**要环回回调**） |
 | Qoder | `qd` | ✅ | 纯 HTTP SSE（COSY 签名，外层包内层） | `/sash/*` | 设备码授权（一次） |
 | Loomy | `lo` | ✅ | 纯 HTTP `/api/v1/chat/completions`（原样透传） | `auth/points-summary` + `points/usage` | **浏览器授权 + 粘贴 cookie**（`onPrompt`） |
 | 豆包 | `db` | ✅ | 纯 HTTP 自定义 SSE（`patch_op` 结构，需双向翻译） | `/alice/commerce/sale/subscription/quota/summary/` | **粘贴 cookie**（`onPrompt`） |
@@ -98,7 +98,8 @@ v2 之后它只有一个对外入口：`/v1/*`（OpenAI 兼容）+ `/api/*` 和�
 2026-11-22 逆出 COSY 签名（一块 wasm 从 `dt-` 现算 `encrypt_user_info` / `key`）之后 CLI
 整条删掉了——顺带把「只能挂一个号」的限制也放开了。
 
-五个通道的文件集也一致：`auth` / `login` / `models` / `upstream` / `usage` / `index`。
+五个通道的文件集大体一致：`auth` / `login` / `models` / `upstream` / `usage` / `index`
+（Trae 新版对话另有 `agent-profile` / `images`）。
 能力差异由 `typeof channel.x === 'function'` 自述（见 `core/channel-info.ts`）：
 **只有 Loomy 没有签到**：上游的 `points/daily-check-in` 要过极验 4 + 设备令牌、而且必须在**前台窗口**完成，网关做不到也不该做——其余四个都能点一下领。
 

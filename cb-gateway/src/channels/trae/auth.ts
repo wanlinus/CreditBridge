@@ -14,21 +14,18 @@ export const TIMEOUT_MS = 20_000;
 export const ACCOUNT_BASE = 'https://api.trae.cn';
 /** 登录授权页的 host。 */
 export const CONSOLE_BASE = 'https://www.trae.cn';
-const EXCHANGE_PATH = '/cloudide/api/v3/trae/oauth/ExchangeToken';
-// 对话请求头的 `x-ide-version` / `x-ide-version-code`。**这两个是抓包得的官方真值**
-// （2026-12-12 Windows 3.4.33 实测），不是猜的：
-// - `x-ide-version` = product.json 的 `appVersion`
-// - `x-ide-version-code` = 客户端 build 号，**跟着版本走**（旧值 20260929 已作废）；
-//   这个头是配置闸门，错值会让 `batch_get_detail_param` 静默返回空模型目录（见 recon §15.3/§21.2）。
-// 注意 `x-ide-version-code` 按接口分档：代码补全类接口用的是另一档（20260212），别照抄。
-const IDE_VERSION = '3.4.33';
-const IDE_VERSION_CODE = '20261124';
+const EXCHANGE_PATH = '/trae/api/v3/oauth/ExchangeToken';
+// 请求头的 `x-ide-version` / `x-ide-version-code`。版本号来自通道身份（会自动跟进官网），
+// 版本码跟着客户端构建走：3.4.44 的官方值是 20261222。
+// 实测 create_agent_task 目前不严卡版本码（3.4.33 / 20261124 也能过），但别因此当它不存在。
+export const TRAE_VERSION_CODE = '20261222';
 const APP_ID = '6eefa01c-1036-4c7e-9ca5-d891f63bfcd8';
 /** OAuth 客户端 id，登录换令牌和后续刷新都用它（取自客户端的 product.json）。 */
 export const TRAE_CLIENT_ID = 'ono9krqynydwx5';
 
-// 对话走这个上游。Trae 把对话流量从 api.trae.cn 移走了（那边 agent 路由现在 404）。
-export const CHAT_BASE = 'https://trae-api-cn.mchost.guru';
+// 对话和模型目录走 agent 域。官方客户端写的逻辑域名是 trae-api-cn.mchost.guru，
+// 但 TTNet 会 dispatch 到 api5-normal；网关直连 HTTP，直接用落点域名。
+export const AGENT_BASE = 'https://api5-normal.mchost.guru';
 
 /**
  * 报给上游的客户端版本号。**值由通道声明**（`traeChannel.identity`），经 `configureIdentity()` 传进来。
@@ -202,7 +199,7 @@ function deviceInfo(credential: any, key: { publicKeyPEM: string }) {
     DeviceType: 'PC',
     DeviceName: process.env.COMPUTERNAME || 'PC',
     DeviceModel: '',
-    ClientVersion: TRAE_CLIENT_VERSION,
+    ClientVersion: TRAE_APP_VERSION || TRAE_CLIENT_VERSION,
     DevicePublicKey: key.publicKeyPEM,
     DeviceBrand: '',
     DeviceCPU: '',
@@ -222,8 +219,7 @@ export async function refreshTraeCredential(credential: TraeCredential): Promise
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        // 客户端 getHeaders(accessToken) 就带这一格；即使它已过期也照样带。
-        'x-cloudide-token': credential.token || '',
+        ...(credential.token ? { Authorization: `Cloud-IDE-JWT ${credential.token}` } : {}),
       },
       body: JSON.stringify({
         ClientID: TRAE_CLIENT_ID,
@@ -232,7 +228,7 @@ export async function refreshTraeCredential(credential: TraeCredential): Promise
         RefreshToken: credential.refreshToken,
         DeviceInfo: deviceInfo(credential, key),
         DeviceProof: deviceProof(credential.refreshToken, key),
-        IDEVersion: TRAE_CLIENT_VERSION,
+        IDEVersion: TRAE_APP_VERSION || TRAE_CLIENT_VERSION,
       }),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
@@ -260,6 +256,7 @@ export async function refreshTraeCredential(credential: TraeCredential): Promise
     token: result.Token,
     refreshToken: typeof result.RefreshToken === 'string' && result.RefreshToken !== '' ? result.RefreshToken : credential.refreshToken,
     expiresAt: toEpoch(result.TokenExpireAt) || toEpoch(result.ExpireAt) || jwtExpiry(result.Token) || Date.now() + 3600 * 1000,
+    refreshExpiresAt: toEpoch(result.RefreshExpireAt) || credential.refreshExpiresAt,
     // 来源照旧：`login` 换来的这套刷过一次之后仍然是「自助登录」的凭据。
     source: credential.source,
   };
@@ -268,39 +265,57 @@ export async function refreshTraeCredential(credential: TraeCredential): Promise
 }
 
 /**
- * Trae 后端认的请求头，照客户端自己发的那一套填。
- *
- * 2026-12-12 抓官方 3.4.33 真机（recon §21）后有四处对齐：
- * - `User-Agent` 必须是 `TraeClient/TTNet`（客户端所有请求都这么发）；
- * - `x-harness` / `x-bridge-transport` 是客户端的身份声明（aha 桥接的 harness）；
- * - `x-ide-version-type` 报 `stable`；
- * - `x-device-id` 优先用凭据里的 aha 真号（`checkinDeviceId`），没有才退回
- *   `sha256(machineId)` 前 32 位——官方发的是 16 位数字真号，两者算法都不同，
- *   这是设备指纹差异（§21.3）。
+ * 新版 agent 域请求头。`create_agent_task` 对请求头比旧接口严：缺 harness 族群会回
+ * 403 access_rejected [U002]，补全后还要求请求体用 masticate 加密（见 upstream.ts）。
+ * 模型目录、上传地址等明文接口共用这一套；加密接口再补 x-request-pin/x-requested-at。
  */
-export function traeHeaders(credential: any) {
-  const machineId = credential.machineId || '';
-  // 和账号接口同源：aha 真号优先，其次自造号，都没有才用 machineId 派生。
-  const realDeviceId = effectiveDeviceId(credential);
-  const deviceId = realDeviceId || (machineId ? crypto.createHash('sha256').update(machineId).digest('hex').substring(0, 32) : '');
+export function traeHeaders(credential: any, encryption?: { pin: string; requestedAt: string }) {
+  const appVersion = TRAE_APP_VERSION || '3.4.44';
+  const traceId = crypto.randomBytes(16).toString('hex');
+  const spanId = crypto.randomBytes(8).toString('hex');
   const headers: Record<string, string> = {
     Authorization: `Cloud-IDE-JWT ${credential.token}`,
     'X-Cloudide-Token': credential.token,
+    'X-Ide-Token': credential.token,
     'User-Agent': 'TraeClient/TTNet',
     'x-uid': credential.userId || '',
     'x-app-id': APP_ID,
-    'x-machine-id': machineId,
-    'x-request-id': crypto.randomUUID(),
-    'x-ide-version': IDE_VERSION,
-    'x-ide-version-code': IDE_VERSION_CODE,
+    'app-version': appVersion,
+    'x-app-version': appVersion,
+    'x-app-version-code': TRAE_VERSION_CODE,
+    'x-ide-version': appVersion,
+    'x-ide-version-code': TRAE_VERSION_CODE,
     'x-ide-version-type': 'stable',
-    'x-harness': '1',
-    'x-bridge-transport': 'aha',
+    'x-plugin-channel': 'stable_cn',
+    'package-type': 'stable_cn',
+    'x-device-id': effectiveDeviceId(credential),
+    'x-machine-id': credential.machineId || '',
+    'x-device-brand': 'ASUS',
+    'x-device-cpu': 'Intel',
     'x-device-type': 'windows',
     'x-os-version': 'Windows 10',
+    'request-traffic-type': 'prod',
+    'x-user-region': 'CN',
+    'x-harness': '1',
+    'x-bridge-transport': 'aha',
+    'x-agent-host-type': '0',
+    'x-lgw-req-sdk-type': '3',
+    'x-lscbd-aid': '787976',
+    'x-lscbd-platform': 'windows',
+    'x-ss-dp': '787976',
+    'x-trae-exec-review-capability': 'exec_review_v1',
+    'x-custom-trace-id': traceId,
+    traceparent: `00-${traceId}-${spanId}-01`,
+    'x-flow-traceparent': `04-${traceId}-${spanId}-01`,
+    'x-request-id': `req_${crypto.randomUUID()}`,
+    'x-trae-request-id': crypto.randomUUID(),
     'Content-Type': 'application/json',
     Accept: 'text/event-stream',
   };
-  if (deviceId) headers['x-device-id'] = deviceId;
+  if (encryption) {
+    headers['x-request-pin'] = encryption.pin;
+    headers['x-requested-at'] = encryption.requestedAt;
+    headers['x-requested-at-ms'] = String(Number(encryption.requestedAt) * 1000);
+  }
   return headers;
 }

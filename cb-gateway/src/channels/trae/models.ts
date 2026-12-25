@@ -5,7 +5,7 @@
 
 import type { Account, CatalogModel, ModelInfo } from '../../types.ts';
 import { contextOptions } from '../../shared/model-settings.ts';
-import { CHAT_BASE, TIMEOUT_MS, traeHeaders } from './auth.ts';
+import { AGENT_BASE, TIMEOUT_MS, traeHeaders } from './auth.ts';
 
 /** 取配置用的 function。**故意和对话请求的 `chat_v3` 不同**，原因见文件头。 */
 const CONFIG_FUNCTION = 'solo_agent';
@@ -33,8 +33,7 @@ export type TraeModelConfig = {
   maxTokens: number;
   /** Max 变体的输出上限（`__max` 的 `max_tokens`，一般是 dev 的两倍）。没有 Max 为 null。 */
   maxTokensMax: number | null;
-  /** 两个变体的真实名字（`xxx__dev` / `__max`）。**Trae 认模型的唯一钥匙**：必须在顶层发 `config_name` + 带后缀的 `model_name`。 */
-  devModelName: string | null;
+  /** Max 变体的真实名字；没有 `__max` 为 null。只用来判断能不能报更宽的窗口。 */
   maxModelName: string | null;
   rate: number | null;
   reasoning: boolean;
@@ -134,7 +133,6 @@ export function parseTraeConfig(doc: any): TraeModelConfig[] {
       contextEstimated,
       maxContext: Number.isFinite(max) && max > 0 ? max : null,
       maxTokens,
-      devModelName: variantName(info, '__dev'),
       // 有 Max 时输出上限要按 Max 那一份报（64000 vs 32000），否则 DSH 会按 dev 的输出预算规划。
       maxModelName,
       maxTokensMax: pickMaxDetail(info) ? Number(pickMaxDetail(info).max_tokens) || null : null,
@@ -147,17 +145,6 @@ export function parseTraeConfig(doc: any): TraeModelConfig[] {
   return out;
 }
 
-/**
- * 对话请求该用的 `model_name`：优先 `__max`，没有 Max 才用 `__dev`。返回 `null` 表示配置里查不到这个模型
- * （配置接口挂了或模型下架），调用方应退回不带 `config_name`/`model_name` 的老形状。
- */
-export async function traeVariantModelName(credential: any, modelId: string): Promise<string | null> {
-  const models = await fetchModels(credential);
-  const model = models.find((item) => item.id === modelId);
-  if (!model) return null;
-  return model.maxModelName || model.devModelName || null;
-}
-
 let cache: { at: number; token: string; models: TraeModelConfig[] } = { at: 0, token: '', models: [] };
 
 /** 拉一次模型配置（带 10 分钟缓存）。失败直接抛——上层会跳过这个账号并记原因，别退回一份会过期的本地快照。 */
@@ -167,7 +154,7 @@ export async function fetchModels(credential: any, force = false): Promise<TraeM
     return cache.models;
   }
 
-  const response = await fetch(`${CHAT_BASE}/api/ide/v1/batch_get_detail_param`, {
+  const response = await fetch(`${AGENT_BASE}/api/ide/v1/batch_get_detail_param`, {
     method: 'POST',
     headers: {
       ...traeHeaders(credential),

@@ -95,7 +95,7 @@
 - 源码是 **TypeScript，无构建步骤**：`node src/index.ts` 直接跑（Node 22.18+ 原生剥离类型）。`.ts` 即产物，改完重启进程即可。
 - **不能写** `enum` / `namespace` / 构造器参数属性 / 装饰器——剥离器做不了，会直接 `SyntaxError`。
 - 类型检查：`npm run check`（`tsc --noEmit`），**0 error 才算过**。
-- **`npm test` 必须过（22 套全跑，一条命令）**。改哪一块跑哪几套：
+- **`npm test` 必须过（23 套全跑，一条命令）**。改哪一块跑哪几套：
 
   | 改什么 | 跑什么 |
   |---|---|
@@ -114,6 +114,7 @@
   | 路由边界 / `/v1/*` 只认 Bearer | `test:routes` |
   | 豆包风控码判定 | `test:doubao` |
   | Loomy 报文/目录/余额归一（cookie、深链回调、字段兜底） | `test:loomy` |
+  | Trae 新版对话（`create_agent_task` / masticate 加密 / SSE 翻译 / 工具调用） | `test:trae` |
   | 前端页面 / 静态资源 | `test:http` + `npm run check:web` |
 
   **这几套钉的都是「不会报错、只会让数字悄悄错」的地方**（细节在各自文件头注释里）：
@@ -127,7 +128,8 @@
     内存副本要跟着变（只写 `store/` 会让 `/api/accounts` 读到旧对象）
   - `test:accounts`：一错就是账本串号，而串号不会报错
 
-  **逆向协议类的改动没有自动化测试**（上游字段映射、SSE 分帧、COSY 签名、各家登录流程）。
+  **逆向协议类并非都有自动化测试**：Trae 新版对话有离线契约（`test:trae`），其余上游字段映射、
+  SSE 分帧、COSY 签名、各家登录流程仍靠真机验证。
   那些改动频率低，改的时候真机验证：起网关 → `/accounts` 登录 → `/keys` 建 key →
   `curl` 打一次 `/v1/chat/completions` → 看 `/api/accounts/<id>/usage` 里有没有那一行。
 

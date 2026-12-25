@@ -1,18 +1,37 @@
-// Trae CN → OpenAI 协议适配层：`POST /api/agent/v3/llm_utils_chat`（`function: "chat_v3"`）说的是另一种方言。
-// 实测必须照做的四点：`tools[].function.parameters` 必须是 JSON **字符串**（传对象回 400）；
-// 回放工具调用要沿用 `function_call` 字段名（用 OpenAI 的 `function` 会被拒，表现为流读取错误）；
-// 每个 `messages[].content` 都必须是分片数组（`role: "tool"` 也不例外）；模型靠顶层 `config_name` + 带后缀 `model_name` 选中。
+// Trae CN 对话：官方 3.4.44 的 SOLO 入口 `create_agent_task`。
+// 旧的 llm_utils_chat 已不再对第三方放行；请求体必须用 masticate 加密（AES-256-GCM），
+// SSE 事件名和字段也变了，所以这里整条链路按新抓包重写，不保留旧协议兼容。
 
 import crypto from 'node:crypto';
 
 import type { Account, ChatOutcome, ChatRequest } from '../../types.ts';
 import { usableCredential } from '../../core/accounts.ts';
-import { UpstreamError, retryAfterAt } from '../../shared/upstream-error.ts';
+import { UpstreamError } from '../../shared/upstream-error.ts';
 import { asCredentialError } from '../../shared/credential-error.ts';
-import { CHAT_BASE, refreshTraeCredential, traeHeaders } from './auth.ts';
-import { fetchModels, traeVariantModelName, type TraeModelConfig } from './models.ts';
+import { beijingDate, beijingWeekday } from '../../shared/clock.ts';
+import {
+  AGENT_BASE,
+  TRAE_APP_VERSION,
+  effectiveDeviceId,
+  refreshTraeCredential,
+  traeHeaders,
+} from './auth.ts';
+import { TRAE_AGENT_VARIABLES } from './agent-profile.ts';
+import { parseInlineImage, uploadTraeImage } from './images.ts';
 
-/** 模块级日志出口：`traeVariantModelName()` 拿不到流式函数里的 `log` 参数，由通道在 `configure()` 里接上。 */
+const CREATE_TASK_PATH = '/api/agent/v3/create_agent_task';
+const CHAT_TIMEOUT_MS = 600_000;
+const PROBE_TIMEOUT_MS = 60_000;
+const IMAGE_LIMIT_BYTES = 8 * 1024 * 1024;
+const IMAGE_TOTAL_BYTES = 20 * 1024 * 1024;
+const HISTORICAL_IMAGE_PLACEHOLDER = '[历史图片（早前轮次已发过，本轮未重新附上）]';
+const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+// 客户端内置的 masticate 基密钥（3.4.44 实测可用；换客户端版本时跟着换）。
+const MASTICATE_BASE_KEY = Buffer.from('6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955', 'hex');
+// conversation_id 在进程内按「账号 + 首条用户消息」稳定，重启换盐避免复用陈旧会话。
+const BOOT_SALT = crypto.randomBytes(8).toString('hex');
+
 let logSink: any = null;
 export function setUpstreamLogger(fn: any) {
   logSink = fn;
@@ -21,237 +40,764 @@ function log(...args: unknown[]) {
   if (logSink) logSink(`[trae-upstream] ${args.join(' ')}`);
 }
 
-const CHAT_PATH = '/api/agent/v3/llm_utils_chat';
-const UPSTREAM_TIMEOUT_MS = 600000;
-/** 探测只读到第一帧，不需要等整段回答。 */
-const PROBE_TIMEOUT_MS = 20000;
-/** 探测最多试几个模型：目录里第三方模型常回 `4001 param is invalid`，不能只看第一个。 */
-const PROBE_MODEL_ATTEMPTS = 8;
+function hex(bytes: number) {
+  return crypto.randomBytes(bytes).toString('hex');
+}
 
-/** Trae 的思考档位是 light / high / extra_high，和 OpenAI 的 `reasoning_effort` 不是一套，所以显式映射、不透传。 */
-function mapReasoningLevel(effort: any) {
+class AgentStreamError extends Error {
+  code: string;
+  constructor(message: string, code = '') {
+    super(message);
+    this.name = 'AgentStreamError';
+    this.code = code;
+  }
+}
+
+export interface ChatProbeResult {
+  ok: boolean;
+  code: string;
+  reason: 'access' | 'model';
+}
+
+interface ToolSlot {
+  id: string;
+  name: string;
+  fragments: any[];
+}
+
+interface AgentFinal {
+  type: 'final';
+  toolCalls: any[];
+  finishReason: string;
+  usage: any | null;
+}
+
+type AgentEvent =
+  | { type: 'delta'; content?: string; reasoning?: string }
+  | AgentFinal;
+
+// ---------------------------------------------------------------------------
+// masticate 请求体加密
+// ---------------------------------------------------------------------------
+
+export function masticateEncrypt(plaintext: string) {
+  const salt = crypto.randomBytes(8);
+  const nonce = crypto.randomBytes(12);
+  const requestedAt = String(Math.floor(Date.now() / 1000));
+  const key = Buffer.from(MASTICATE_BASE_KEY);
+  for (let i = 0; i < 8; i += 1) key[i] ^= salt[i];
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, nonce);
+  cipher.setAAD(Buffer.from(requestedAt));
+  const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  return {
+    body: Buffer.concat([nonce, ciphertext, cipher.getAuthTag()]).toString('base64'),
+    pin: salt.toString('hex'),
+    requestedAt,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI messages → create_agent_task 的单条 user_input
+// ---------------------------------------------------------------------------
+
+function contentParts(content: any): any[] {
+  if (content === undefined || content === null) return [];
+  if (typeof content === 'string') return [content];
+  if (Array.isArray(content)) return content;
+  if (typeof content === 'object') return [content];
+  return [String(content)];
+}
+
+function partText(part: any): string {
+  if (typeof part === 'string') return part;
+  if (!part || typeof part !== 'object') return '';
+  const type = String(part.type || '').toLowerCase();
+  if (type === 'text' || type === 'input_text' || type === 'output_text') {
+    const value = part.text ?? part.content;
+    return value === undefined || value === null ? '' : String(value);
+  }
+  if (!type && typeof part.text === 'string') return part.text;
+  return '';
+}
+
+function imageOfPart(part: any): { isImage: boolean; url: string } {
+  if (!part || typeof part !== 'object') return { isImage: false, url: '' };
+  const direct = part.image_url;
+  if (direct && typeof direct === 'object' && typeof direct.url === 'string' && direct.url) {
+    return { isImage: true, url: direct.url };
+  }
+  if (typeof direct === 'string' && direct) return { isImage: true, url: direct };
+  const type = String(part.type || '').toLowerCase();
+  const likelyImage = type === 'image_url' || type === 'image' || type === 'input_image' || 'image_url' in part;
+  if (!likelyImage) return { isImage: false, url: '' };
+  for (const key of ['url', 'image', 'data']) {
+    const value = part[key];
+    if (typeof value === 'string' && value) return { isImage: true, url: value };
+    if (value && typeof value === 'object' && typeof value.url === 'string' && value.url) {
+      return { isImage: true, url: value.url };
+    }
+  }
+  if (part.source && typeof part.source === 'object') {
+    const source = part.source;
+    if (source.type === 'base64' && typeof source.data === 'string' && source.data) {
+      const media = typeof source.media_type === 'string' && source.media_type ? source.media_type : 'image/png';
+      return { isImage: true, url: `data:${media};base64,${source.data}` };
+    }
+    if (typeof source.url === 'string' && source.url) return { isImage: true, url: source.url };
+    if (typeof source.data === 'string' && source.data) return { isImage: true, url: source.data };
+  }
+  if (typeof part.file_id === 'string' && part.file_id) return { isImage: true, url: `file_id:${part.file_id}` };
+  return { isImage: true, url: '' };
+}
+
+export async function flattenMessages(
+  messages: any[],
+  uploadImage?: (data: Buffer, mime: string) => Promise<string>,
+): Promise<{ prompt: string; systemPrompt: string; imageIds: string[] }> {
+  if (!Array.isArray(messages)) throw new UpstreamError(400, 'messages 必须是数组', { code: 'trae_invalid_request' });
+
+  let turnStart = messages.length;
+  if (messages.length > 0) {
+    const last = messages[messages.length - 1];
+    if (last && String(last.role || '').trim().toLowerCase() === 'user') {
+      turnStart = messages.length - 1;
+      while (turnStart > 0) {
+        const previous = messages[turnStart - 1];
+        if (previous && String(previous.role || '').trim().toLowerCase() === 'user') turnStart -= 1;
+        else break;
+      }
+    }
+  }
+
+  const callNames = new Map<string, string>();
+  for (const message of messages) {
+    if (!message || typeof message !== 'object' || !Array.isArray(message.tool_calls)) continue;
+    for (const call of message.tool_calls) {
+      if (!call || typeof call !== 'object') continue;
+      const fn = call.function && typeof call.function === 'object' ? call.function : {};
+      const id = typeof call.id === 'string' ? call.id : '';
+      const name = String(fn.name || call.name || '').trim();
+      if (id && name) callNames.set(id, name);
+    }
+  }
+
+  const imageIds: string[] = [];
+  let remaining = IMAGE_TOTAL_BYTES;
+
+  const renderParts = async (content: any, current: boolean): Promise<string> => {
+    const pieces: string[] = [];
+    for (const part of contentParts(content)) {
+      if (typeof part === 'string') {
+        if (part) pieces.push(part);
+        continue;
+      }
+      if (!part || typeof part !== 'object') continue;
+      const image = imageOfPart(part);
+      if (image.isImage) {
+        if (!uploadImage) throw new UpstreamError(400, '当前请求没有图片上传能力', { code: 'trae_invalid_image' });
+        if (!current) {
+          pieces.push(HISTORICAL_IMAGE_PLACEHOLDER);
+          continue;
+        }
+        const limit = Math.min(IMAGE_LIMIT_BYTES, remaining);
+        const parsed = parseInlineImage(image.url, limit);
+        const imageId = await uploadImage(parsed.data, parsed.mime);
+        remaining -= parsed.data.length;
+        imageIds.push(imageId);
+        pieces.push(`[Image #${imageIds.length}]`);
+        continue;
+      }
+      const text = partText(part);
+      if (text) {
+        pieces.push(text);
+        continue;
+      }
+      if (!('text' in part)) {
+        try {
+          const serialized = JSON.stringify(part);
+          if (serialized && serialized !== '{}') pieces.push(serialized);
+        } catch {
+          /* 无法序列化的对象直接丢弃 */
+        }
+      }
+    }
+    return pieces.join('\n').trim();
+  };
+
+  const blocks: string[] = [];
+  const systemParts: string[] = [];
+  let seenNonSystem = false;
+
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (!message || typeof message !== 'object') continue;
+    const role = String(message.role || '').trim().toLowerCase() || 'user';
+    if (role === 'system' || role === 'developer') {
+      const text = await renderParts(message.content, false);
+      if (text) systemParts.push(text);
+      continue;
+    }
+    seenNonSystem = true;
+    const text = await renderParts(message.content, role === 'user' && index >= turnStart);
+    if (role === 'user') {
+      blocks.push(`User: ${text}`);
+    } else if (role === 'assistant') {
+      let output = 'Assistant:';
+      if (text) output += ` ${text}`;
+      if (Array.isArray(message.tool_calls)) {
+        for (const call of message.tool_calls) {
+          if (!call || typeof call !== 'object') continue;
+          const fn = call.function && typeof call.function === 'object' ? call.function : {};
+          const name = String(fn.name || call.name || '').trim();
+          let args = fn.arguments;
+          if (args === undefined || args === null) args = '{}';
+          if (typeof args !== 'string') {
+            try {
+              args = JSON.stringify(args);
+            } catch {
+              args = '{}';
+            }
+          }
+          output += `\n[Assistant called tool ${name} (call_id=${String(call.id || '')}) with arguments: ${args}]`;
+        }
+      }
+      blocks.push(output);
+    } else if (role === 'tool' || role === 'function') {
+      const callId = String(message.tool_call_id || '');
+      const name = String(message.name || callNames.get(callId) || '');
+      blocks.push(`Tool result (call_id=${callId}${name ? `, name=${name}` : ''}):\n${text}`);
+    } else {
+      blocks.push(`${role}: ${text}`);
+    }
+  }
+
+  if (!seenNonSystem || blocks.length === 0) {
+    throw new UpstreamError(400, 'messages 里没有可发送给 Trae 的内容', { code: 'trae_invalid_request' });
+  }
+  return { prompt: blocks.join('\n\n'), systemPrompt: systemParts.join('\n\n'), imageIds };
+}
+
+// ---------------------------------------------------------------------------
+// tools → mcp_tool_list
+// ---------------------------------------------------------------------------
+
+export function buildToolSpecs(payload: any) {
+  const empty = () => ({ mcpToolList: [] as any[], mcpToolName: {} as Record<string, string[]>, allowedNames: [] as string[] });
+  let choiceName = '';
+  const choice = payload?.tool_choice;
+  if (typeof choice === 'string') {
+    const value = choice.trim().toLowerCase();
+    if (value === 'none') return empty();
+    if (value && !['auto', 'required', 'any'].includes(value)) choiceName = choice.trim();
+  } else if (choice && typeof choice === 'object') {
+    if (String(choice.type || '').toLowerCase() === 'none') return empty();
+    const fn = choice.function && typeof choice.function === 'object' ? choice.function : choice;
+    choiceName = String(fn.name || '').trim();
+  }
+
+  const tools = Array.isArray(payload?.tools) ? payload.tools : [];
+  const specs: any[] = [];
+  const names: string[] = [];
+  const seen = new Set<string>();
+  for (const tool of tools) {
+    if (!tool || typeof tool !== 'object') continue;
+    const fn = tool.function && typeof tool.function === 'object' ? tool.function : tool;
+    const name = String(fn.name || '').trim();
+    if (!name || seen.has(name) || (choiceName && name !== choiceName)) continue;
+    let schema = '{"type":"object","properties":{}}';
+    const parameters = fn.parameters;
+    if (typeof parameters === 'string') {
+      try {
+        const parsed = JSON.parse(parameters);
+        if (parsed && typeof parsed === 'object') schema = parameters;
+      } catch {
+        /* 参数不是 JSON，退回空 schema */
+      }
+    } else if (parameters && typeof parameters === 'object') {
+      try {
+        schema = JSON.stringify(parameters);
+      } catch {
+        /* 保留空 schema */
+      }
+    }
+    specs.push({
+      name,
+      full_label: `client_${name}`,
+      description: typeof fn.description === 'string' ? fn.description : '',
+      input_schema: schema,
+    });
+    names.push(name);
+    seen.add(name);
+  }
+  if (!specs.length) return empty();
+  return {
+    mcpToolList: [{ server_name: 'client', defer_loading_server_name: 'client', tools: specs }],
+    mcpToolName: { client: names },
+    allowedNames: names,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// conversation_id / 请求体
+// ---------------------------------------------------------------------------
+
+function firstUserText(messages: any[]): string {
+  for (const message of messages) {
+    if (!message || typeof message !== 'object') continue;
+    if (String(message.role || '').trim().toLowerCase() !== 'user') continue;
+    const parts: string[] = [];
+    for (const part of contentParts(message.content)) {
+      const text = partText(part);
+      if (text) parts.push(text);
+    }
+    const joined = parts.join('\n').trim();
+    if (joined) return joined;
+  }
+  try {
+    return JSON.stringify(messages.slice(0, 1));
+  } catch {
+    return 'empty';
+  }
+}
+
+function deriveConversationId(messages: any[], scope: string): string {
+  const basis = `trae-agent-v3|${BOOT_SALT}|${scope}|${firstUserText(messages)}`;
+  const digest = crypto.createHash('sha256').update(basis).digest();
+  const raw = Buffer.from(digest.subarray(0, 16));
+  raw[6] = (raw[6] & 0x0f) | 0x40;
+  raw[8] = (raw[8] & 0x3f) | 0x80;
+  const value = raw.toString('hex');
+  return `${value.slice(0, 8)}-${value.slice(8, 12)}-${value.slice(12, 16)}-${value.slice(16, 20)}-${value.slice(20, 32)}`;
+}
+
+function mapReasoningLevel(effort: any): string {
   if (effort === undefined || effort === null || effort === '') return 'high';
   const value = String(effort).toLowerCase();
-  if (value === 'off' || value === 'none' || value === 'minimal' || value === 'low' || value === 'light') return 'light';
+  if (value === 'off' || value === 'none') return '';
+  if (value === 'minimal' || value === 'low' || value === 'light') return 'light';
+  if (value === 'medium' || value === 'high') return 'high';
   if (value === 'xhigh' || value === 'max' || value === 'extra_high') return 'extra_high';
   return 'high';
 }
 
-/**
- * Trae 认模型的**唯一**正确姿势：顶层 `config_name` + 带后缀的 `model_name`（`__dev`/`__max`）。
- * 实测：只发裸 `model` → 服务端忽略模型、落到账号默认模型（23 万 token 就 4026）；裸 `model_name` → `4023 model is unknown`。
- * `custom_model` 里照抄客户端形状（服务端不看，但更像真客户端）。拿不到变体名时不发这两个字段。
- */
-function modelSelector(model: string, variant: string | null) {
-  return variant ? { config_name: model, model_name: variant } : {};
-}
+async function buildAgentRequestBody(account: Account, credential: any, payload: any) {
+  const model = typeof payload?.model === 'string' ? payload.model.trim() : '';
+  if (!model) throw new UpstreamError(400, '缺少 model', { code: 'trae_invalid_request' });
+  const messages = Array.isArray(payload?.messages) ? payload.messages : [];
+  const flatten = await flattenMessages(messages, (data, mime) => uploadTraeImage(credential, data, mime));
+  const tools = buildToolSpecs(payload);
+  const now = Date.now();
+  const today = beijingDate(now);
+  const weekday = WEEKDAY_NAMES[beijingWeekday(now)] || 'Sunday';
+  const uid = String(credential.userId || account.profile?.uid || '');
+  const deviceId = effectiveDeviceId(credential);
+  const variables: Record<string, unknown> = { ...TRAE_AGENT_VARIABLES };
+  variables.powered_by = model;
+  variables.date = today;
+  variables.current_time = `${today.replace(/-/gu, '')} 00:00:00, ${weekday}`;
+  variables.custom_agent_prompt = flatten.systemPrompt || null;
+  variables.unique_user_id = deviceId || uid;
+  variables.raw_input = flatten.prompt;
+  variables.input = flatten.prompt;
 
-/**
- * 取出上游模型名（只做类型收窄，**不做别名翻译**）：模型名对不对由 `chatTrae()` 拿实时配置核。
- * **不要加回别名映射表**——那是第二份会过期的模型映射，它烂过一次。
- */
-function traeModelName(requested: unknown) {
-  return typeof requested === 'string' ? requested : '';
-}
-
-/** 从 OpenAI 风格的 content 分片里取出图片 URL。Trae 只认一种形状： `{ type: "image_url", image_url: { url: "data:image/png;base64,..." } }`。
- * 其它写法（裸 `url`、Anthropic 的 `source` 等）一律回 4001 `param is invalid`，所以下面的分支是**兜底转换**，不是上游认的形状。 */
-function imageUrlOf(part: any) {
-  const inner = part.image_url;
-  if (typeof inner === 'string' && inner !== '') return inner;
-  if (inner && typeof inner === 'object' && typeof inner.url === 'string' && inner.url !== '') return inner.url;
-  if (typeof part.url === 'string' && part.url !== '') return part.url;
-  if (part.source && typeof part.source === 'object' && part.source.type === 'base64' && typeof part.source.data === 'string') {
-    const media = typeof part.source.media_type === 'string' ? part.source.media_type : 'image/png';
-    return `data:${media};base64,${part.source.data}`;
+  const queryItems: any[] = [{ type: 'text', data: { content: flatten.prompt } }];
+  const userMessages: any[] = [{ type: 'text', text_content: flatten.prompt }];
+  for (const id of flatten.imageIds) {
+    queryItems.push({ type: 'image', data: { image_id: id } });
+    userMessages.push({ type: 'image', image_id: id });
   }
-  return '';
+  const query = JSON.stringify(queryItems);
+  const rawRules = flatten.systemPrompt
+    ? [{ file_path: 'SYSTEM_INSTRUCTIONS.md', content: flatten.systemPrompt, rule_type: 'always_apply' }]
+    : [];
+  const body: Record<string, any> = {
+    agent_id: null,
+    tunnel_id: null,
+    is_custom_model: false,
+    provider: '',
+    conversation_id: deriveConversationId(messages, String(account.id || uid)),
+    session_id: hex(12),
+    user_id: uid,
+    device_id: deviceId,
+    ide_version: TRAE_APP_VERSION || '3.4.44',
+    plugin_channel: 'stable_cn',
+    agent_type: 'solo_agent',
+    function: 'solo_agent',
+    config_name: model,
+    model_name: model,
+    config_source: 1,
+    agent_version: 'v3',
+    mode_type: 2,
+    is_solo_mode: true,
+    session_type: 'side_chat',
+    permission_profile_id: 'auto_approval',
+    extra: { auth_token: credential.token, user_scope: 'marscode' },
+    query,
+    user_input: { id: hex(12), messages: userMessages, query },
+    history_id_list: [],
+    missing_history: null,
+    available_tool_list: [],
+    mcp_tool_list: tools.mcpToolList,
+    mcp_tool_name: tools.mcpToolName,
+    render_context: { variables: JSON.stringify(variables), references: {} },
+    request_seq: 1,
+    queue_id: null,
+    custom_agent_list: [],
+    custom_subagent_info: {},
+    extra_config: {
+      disable_parallel_agent: true,
+      enable_todo_list: true,
+      enable_core_memory: false,
+      enable_ask_user_question_tool_user_config: true,
+      enable_init_command_user_config: false,
+      enable_chat_memory_user_config: false,
+      enable_cloud_memory_client_config: false,
+      disable_exit_plan_mode_tool: true,
+      visible_session_ids: null,
+      hooks_configured: false,
+    },
+    skill_list: [],
+    skill_list_changed: false,
+    access_type: 0,
+    is_remote_req: false,
+    mcp_folder_base_path: '',
+    enable_decouple_model_extra_config: true,
+    history_message_limit: 600,
+    raw_rules: rawRules,
+  };
+  const effort = mapReasoningLevel(payload?.reasoning_effort);
+  if (effort) body.reasoning_effort_level = effort;
+  return { body, allowedNames: tools.allowedNames };
 }
 
-/** 把 OpenAI 的 content 值摊平成 Trae 的 content 分片数组。 */
-function toParts(content: any) {
-  if (typeof content === 'string') return content === '' ? [] : [{ type: 'text', text: content }];
-  if (!Array.isArray(content)) return [];
-  const parts = [];
-  for (const part of content) {
-    if (typeof part === 'string') {
-      if (part !== '') parts.push({ type: 'text', text: part });
-      continue;
-    }
-    if (!part || typeof part !== 'object') continue;
-    const type = typeof part.type === 'string' ? part.type : '';
-    if (type === 'text' && typeof part.text === 'string') {
-      if (part.text !== '') parts.push({ type: 'text', text: part.text });
-    } else if (type === 'input_text' && typeof part.text === 'string') {
-      if (part.text !== '') parts.push({ type: 'text', text: part.text });
-    } else if (type === 'image_url' || type === 'image' || type === 'input_image') {
-      const url = imageUrlOf(part);
-      if (url !== '') parts.push({ type: 'image_url', image_url: { url } });
-    }
-  }
-  return parts;
-}
+// ---------------------------------------------------------------------------
+// tool call 合并 / 拆 run_mcp
+// ---------------------------------------------------------------------------
 
-/** 把回放的 assistant tool_calls 数组转成 Trae 的 `function_call` 形状。 */
-function toTraeToolCalls(toolCalls: any) {
-  if (!Array.isArray(toolCalls)) return undefined;
-  const out = [];
-  for (const call of toolCalls) {
-    if (!call || typeof call !== 'object') continue;
-    const fn = call.function_call || call.function || {};
-    const name = typeof fn.name === 'string' ? fn.name : '';
-    let args = fn.arguments;
-    if (typeof args !== 'string') {
+function mergeToolArgs(fragments: any[]): Record<string, any> {
+  const slots = new Map<string, { s: string; raw: any; hasRaw: boolean; isStr: boolean }>();
+  const order: string[] = [];
+  for (const fragment of fragments) {
+    let object: any = null;
+    if (fragment && typeof fragment === 'object' && !Array.isArray(fragment)) {
+      object = fragment;
+    } else if (typeof fragment === 'string') {
       try {
-        args = JSON.stringify(args ?? {});
+        const parsed = JSON.parse(fragment);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) object = parsed;
       } catch {
-        args = '{}';
+        /* 非 JSON 片段忽略 */
       }
     }
-    if (name === '') continue;
-    out.push({
-      index: out.length,
-      id: typeof call.id === 'string' && call.id !== '' ? call.id : crypto.randomUUID(),
-      type: 'function',
-      function_call: { name, arguments: args },
-    });
+    if (!object) continue;
+    for (const [key, value] of Object.entries(object)) {
+      let slot = slots.get(key);
+      if (!slot) {
+        slot = { s: '', raw: undefined, hasRaw: false, isStr: false };
+        slots.set(key, slot);
+        order.push(key);
+      }
+      if (typeof value === 'string') {
+        if (!value) {
+          if (!slot.isStr && !slot.hasRaw) slot.isStr = true;
+          continue;
+        }
+        slot.isStr = true;
+        if (slot.s && value.startsWith(slot.s)) slot.s = value;
+        else slot.s += value;
+      } else if (value !== null && value !== undefined) {
+        slot.raw = value;
+        slot.hasRaw = true;
+        slot.isStr = false;
+      }
+    }
   }
-  return out.length > 0 ? out : undefined;
+  if (!order.length) {
+    for (let i = fragments.length - 1; i >= 0; i -= 1) {
+      const value = fragments[i];
+      if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+      if (typeof value === 'string') {
+        try {
+          const parsed = JSON.parse(value);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+        } catch {
+          /* 继续往前找 */
+        }
+      }
+    }
+    return {};
+  }
+  const out: Record<string, any> = {};
+  for (const key of order) {
+    const slot = slots.get(key)!;
+    if (slot.isStr) out[key] = slot.s;
+    else if (slot.hasRaw) out[key] = slot.raw;
+  }
+  return out;
 }
 
-/** 把 OpenAI 的工具列表转成 Trae 的，并把 `parameters` 序列化成字符串。 */
-function toTraeTools(tools: any) {
-  if (!Array.isArray(tools) || tools.length === 0) return undefined;
-  const out = [];
-  for (const tool of tools) {
-    const fn = tool && (tool.function || tool);
-    if (!fn || typeof fn.name !== 'string' || fn.name === '') continue;
-    let parameters = fn.parameters;
-    if (parameters === undefined || parameters === null) parameters = { type: 'object', properties: {} };
-    let serialized;
+function unwrapToolCall(name: string, args: Record<string, any>, allowed: Set<string>): [string, Record<string, any>] {
+  if (name === 'run_mcp') {
+    let inner = typeof args.tool_name === 'string' ? args.tool_name : typeof args.name === 'string' ? args.name : '';
+    if (inner) {
+      inner = inner.trim();
+      if (allowed.size && !allowed.has(inner) && inner.startsWith('client_') && allowed.has(inner.slice(7))) {
+        inner = inner.slice(7);
+      }
+      let realArgs: any = args.args !== undefined ? args.args : args.arguments;
+      if (typeof realArgs === 'string') {
+        if (!realArgs.trim()) realArgs = {};
+        else {
+          try {
+            realArgs = JSON.parse(realArgs);
+          } catch {
+            realArgs = { arguments: realArgs };
+          }
+        }
+      }
+      if (!realArgs || typeof realArgs !== 'object' || Array.isArray(realArgs)) realArgs = {};
+      return [inner, realArgs];
+    }
+  }
+  return [name, args && typeof args === 'object' && !Array.isArray(args) ? args : {}];
+}
+
+function finalizeToolCalls(
+  slots: Map<string, ToolSlot>,
+  order: string[],
+  allowed: Set<string>,
+): any[] {
+  const calls: any[] = [];
+  for (const key of order) {
+    const slot = slots.get(key);
+    if (!slot) continue;
+    const [name, args] = unwrapToolCall(slot.name, mergeToolArgs(slot.fragments), allowed);
+    if (!name) continue;
+    let encoded = '{}';
     try {
-      serialized = typeof parameters === 'string' ? parameters : JSON.stringify(parameters);
+      encoded = JSON.stringify(args ?? {});
     } catch {
-      serialized = '{"type":"object","properties":{}}';
+      encoded = '{}';
     }
-    out.push({
+    calls.push({
+      index: calls.length,
+      id: slot.id || `call_${hex(12)}`,
       type: 'function',
-      function: {
-        name: fn.name,
-        description: typeof fn.description === 'string' ? fn.description : '',
-        parameters: serialized,
-      },
+      function: { name, arguments: encoded },
     });
   }
-  return out.length > 0 ? out : undefined;
+  return calls;
 }
 
-/** 用 OpenAI 的 chat-completions 请求体拼出 Trae 的请求体。 `sessionId` 让同一段对话的轮次落在上游同一个会话里。
- * `variant` 是带 `__max`/`__dev` 后缀的上游模型名，见 `modelSelector()`。 */
-function buildTraeBody(payload: any, sessionId: any, variant: string | null) {
-  const rawMessages = Array.isArray(payload.messages) ? payload.messages : [];
-  const messages = [];
-  for (const message of rawMessages) {
-    if (!message || typeof message !== 'object') continue;
-    const role = typeof message.role === 'string' ? message.role : 'user';
+// ---------------------------------------------------------------------------
+// SSE 解码
+// ---------------------------------------------------------------------------
 
-    if (role === 'tool' || role === 'function') {
-      const parts = toParts(message.content);
-      messages.push({
-        role: 'tool',
-        tool_call_id: typeof message.tool_call_id === 'string' ? message.tool_call_id : '',
-        content: parts.length > 0 ? parts : [{ type: 'text', text: '' }],
-      });
-      continue;
-    }
-
-    // Trae 没有 `developer` 角色。
-    const normalizedRole = role === 'developer' ? 'system' : role;
-    if (normalizedRole !== 'system' && normalizedRole !== 'user' && normalizedRole !== 'assistant') continue;
-
-    const entry: any = { role: normalizedRole, content: toParts(message.content) };
-    if (!entry.content.length) entry.content = [{ type: 'text', text: '' }];
-
-    if (normalizedRole === 'assistant') {
-      const toolCalls = toTraeToolCalls(message.tool_calls);
-      if (toolCalls) entry.tool_calls = toolCalls;
-    }
-    messages.push(entry);
-  }
-
-  const model = traeModelName(payload.model);
-  const level = mapReasoningLevel(payload.reasoning_effort);
-  // `multimodal` 是能力声明、不是闸门：带图片的请求无论开不开都能成功，如实上报。
-  const carriesImage = messages.some(
-    (m: any) => Array.isArray(m.content) && m.content.some((p: any) => p && p.type === 'image_url'),
-  );
-  const body: any = {
-    messages,
-    model,
-    ...modelSelector(model, variant),
-    function: 'chat_v3',
-    stream: true,
-    request_id: sessionId,
-    session_id: sessionId,
-    reasoning_effort_level: level,
-    custom_model: {
-      provider: '',
-      config_name: model,
-      display_model_name: model,
-      model_name: variant || model,
-      is_preset: true,
-      config_source: 1,
-      multimodal: carriesImage,
-      reasoning_effort_level: level,
-    },
-  };
-
-  const tools = toTraeTools(payload.tools);
-  if (tools) body.tools = tools;
-  if (typeof payload.max_tokens === 'number' && payload.max_tokens > 0) body.max_tokens = payload.max_tokens;
-  if (typeof payload.temperature === 'number') body.temperature = payload.temperature;
-  return body;
-}
-
-/** 把裸 SSE 字节流按空行切成帧。 */
-function frameSplitter() {
-  let buffer = '';
-  return {
-    push(text: any) {
-      buffer += text;
-      const frames = [];
-      let index = buffer.indexOf('\n\n');
-      while (index >= 0) {
-        frames.push(buffer.slice(0, index));
-        buffer = buffer.slice(index + 2);
-        index = buffer.indexOf('\n\n');
-      }
-      return frames;
-    },
-    flush() {
-      const rest = buffer;
-      buffer = '';
-      return rest.trim() === '' ? [] : [rest];
-    },
-  };
-}
-
-/** 把一帧 SSE 解析成 `{ event, data }`。 */
-function parseFrame(frame: any) {
+function parseSseFrame(frame: string): { event: string; data: any } {
   let event = '';
-  const dataLines = [];
+  const dataLines: string[] = [];
   for (const line of frame.split(/\r?\n/u)) {
     if (line.startsWith('event:')) event = line.slice(6).trim();
-    else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+    else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
   }
-  const raw = dataLines.join('');
-  if (raw === '') return { event, data: undefined };
+  let raw = dataLines.join('\n');
+  if (!event && !dataLines.length && frame.trim().startsWith('{')) raw = frame.trim();
+  if (!raw.trim()) return { event, data: null };
   try {
     return { event, data: JSON.parse(raw) };
   } catch {
     return { event, data: raw };
   }
 }
+
+function errorOfData(data: any): { code: string; message: string } {
+  let code: any = null;
+  let message = '';
+  if (data && typeof data === 'object') {
+    code = data.code ?? null;
+    message = String(data.message || data.msg || '');
+    if (data.error && typeof data.error === 'object') {
+      if (code === null || code === undefined) code = data.error.code ?? null;
+      if (!message) message = String(data.error.message || '');
+    } else if (data.error && typeof data.error === 'string') {
+      if (!message) message = data.error;
+    }
+  } else if (typeof data === 'string') {
+    message = data;
+  }
+  if (!message) message = code === null || code === undefined ? 'Trae upstream error' : String(code);
+  return { code: code === null || code === undefined ? '' : String(code), message };
+}
+
+function mapFinishReason(reason: string): string {
+  const value = String(reason || '').toLowerCase();
+  if (value === 'end_turn') return 'stop';
+  if (value === 'tool_use') return 'tool_calls';
+  if (value === 'max_tokens') return 'length';
+  return value;
+}
+
+export function mapTraeTokenUsage(data: any): any | null {
+  const source = data && typeof data === 'object' && data.usage && typeof data.usage === 'object' ? data.usage : data;
+  if (!source || typeof source !== 'object' || typeof source.prompt_tokens !== 'number') return null;
+  const counter = (value: any) => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined);
+  const cacheRead = counter(source.cache_read_input_tokens);
+  const cacheWrite = counter(source.cache_creation_input_tokens);
+  const details: Record<string, number> = {};
+  if (cacheRead !== undefined) details.cached_tokens = cacheRead;
+  if (cacheWrite !== undefined) details.cache_write_tokens = cacheWrite;
+  return {
+    prompt_tokens: source.prompt_tokens,
+    completion_tokens: typeof source.completion_tokens === 'number' ? source.completion_tokens : 0,
+    total_tokens: typeof source.total_tokens === 'number' ? source.total_tokens : 0,
+    ...(typeof source.reasoning_tokens === 'number' ? { completion_tokens_details: { reasoning_tokens: source.reasoning_tokens } } : {}),
+    ...(Object.keys(details).length ? { prompt_tokens_details: details } : {}),
+  };
+}
+
+function mergeUsage(previous: any | null, incoming: any): any {
+  if (!incoming) return previous;
+  const next: any = previous ? { ...previous } : {};
+  for (const [key, value] of Object.entries(incoming)) {
+    if (key === 'prompt_tokens_details' || key === 'completion_tokens_details') {
+      next[key] = { ...(previous?.[key] || {}), ...(value as any) };
+    } else {
+      next[key] = value;
+    }
+  }
+  if (typeof next.total_tokens !== 'number' || next.total_tokens === 0) {
+    next.total_tokens = (Number(next.prompt_tokens) || 0) + (Number(next.completion_tokens) || 0);
+  }
+  return next;
+}
+
+async function* readAgentEvents(
+  stream: any,
+  allowedNames: string[],
+  onUsage: (usage: any) => void,
+): AsyncGenerator<AgentEvent> {
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  const slots = new Map<string, ToolSlot>();
+  const order: string[] = [];
+  const allowed = new Set(allowedNames);
+  let usage: any = null;
+  let finishReason = '';
+  let sawTurnCompletion = false;
+  let sawText = false;
+  let sawReasoning = false;
+  let firstEvent = true;
+
+  const handleFrame = (frame: string): AgentEvent[] => {
+    if (!frame.trim()) return [];
+    const { event, data } = parseSseFrame(frame);
+    if (firstEvent) {
+      firstEvent = false;
+      const looksLikeError =
+        (event === '' && data && typeof data === 'object' && (data.code !== undefined || data.error !== undefined)) ||
+        event === 'error';
+      if (looksLikeError) {
+        const detail = errorOfData(data);
+        throw new AgentStreamError(detail.message, detail.code);
+      }
+    }
+    if (event === 'error') {
+      const detail = errorOfData(data);
+      throw new AgentStreamError(detail.message, detail.code);
+    }
+    if (!data || typeof data !== 'object') return [];
+
+    if (event === 'thought') {
+      const reasoning = typeof data.reasoning_content === 'string' ? data.reasoning_content : '';
+      const content = typeof data.thought === 'string' ? data.thought : '';
+      if (reasoning) sawReasoning = true;
+      if (content) sawText = true;
+      return reasoning || content ? [{ type: 'delta', content, reasoning }] : [];
+    }
+    if (event === 'output' || event === 'message') {
+      const reasoning = typeof data.reasoning_content === 'string' ? data.reasoning_content : '';
+      const content = typeof data.response === 'string' ? data.response : typeof data.content === 'string' ? data.content : '';
+      if (reasoning) sawReasoning = true;
+      if (content) sawText = true;
+      return reasoning || content ? [{ type: 'delta', content, reasoning }] : [];
+    }
+    if (event === 'tool_call') {
+      const id = String(data.toolcall_id || data.tool_call_id || data.toolCallId || '').trim();
+      const name = String(data.tool_name || data.name || '').trim();
+      if (!id && !name) return [];
+      const key = id || `name:${name}`;
+      let slot = slots.get(key);
+      if (!slot) {
+        slot = { id, name, fragments: [] };
+        slots.set(key, slot);
+        order.push(key);
+      }
+      if (name) slot.name = name;
+      const args = data.arguments !== undefined ? data.arguments : data.args;
+      if (args !== undefined && args !== null && args !== '') slot.fragments.push(args);
+      return [];
+    }
+    if (event === 'token_usage') {
+      const mapped = mapTraeTokenUsage(data);
+      if (mapped) {
+        usage = mergeUsage(usage, mapped);
+        onUsage(usage);
+      }
+      return [];
+    }
+    if (event === 'turn_completion') {
+      sawTurnCompletion = true;
+      const reason = String(data.finish_reason || data.stop_reason || '').trim();
+      if (reason) {
+        const mapped = mapFinishReason(reason);
+        if (['stop', 'tool_calls', 'length', 'content_filter'].includes(mapped)) finishReason = mapped;
+      }
+      return [];
+    }
+    if (event === 'done' || event === 'chat_done') {
+      sawTurnCompletion = true;
+      const reason = String(data.finish_reason || data.stop_reason || '').trim();
+      if (reason) finishReason = mapFinishReason(reason);
+      return [];
+    }
+    return [];
+  };
+
+  for await (const chunk of stream) {
+    buffer += decoder.decode(chunk, { stream: true });
+    let match = /\r?\n\r?\n/u.exec(buffer);
+    while (match) {
+      const frame = buffer.slice(0, match.index);
+      buffer = buffer.slice(match.index + match[0].length);
+      for (const event of handleFrame(frame)) yield event;
+      match = /\r?\n\r?\n/u.exec(buffer);
+    }
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) {
+    for (const event of handleFrame(buffer)) yield event;
+  }
+
+  const toolCalls = finalizeToolCalls(slots, order, allowed);
+  const visible = sawText || sawReasoning;
+  if (!sawTurnCompletion) {
+    throw new AgentStreamError(visible || toolCalls.length ? 'Trae 流在 turn_completion 前结束' : 'Trae 流没有返回内容', 'truncated');
+  }
+  if (!visible && toolCalls.length === 0) {
+    throw new AgentStreamError('Trae 流没有返回内容', 'empty');
+  }
+  let finalReason = finishReason;
+  if (toolCalls.length > 0) {
+    finalReason = finishReason === 'length' ? 'length' : 'tool_calls';
+  } else if (!finalReason) {
+    finalReason = 'stop';
+  }
+  yield { type: 'final', toolCalls, finishReason: finalReason, usage };
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI 帧
+// ---------------------------------------------------------------------------
 
 function openAiChunk(id: any, model: any, delta: any, finishReason?: any, usage?: any) {
   const chunk: any = {
@@ -267,317 +813,145 @@ function openAiChunk(id: any, model: any, delta: any, finishReason?: any, usage?
   return `data: ${JSON.stringify(chunk)}\n\n`;
 }
 
-function openAiErrorChunk(_id: any, _model: any, message: any) {
+function openAiErrorChunk(message: string) {
   return `data: ${JSON.stringify({ error: { message, type: 'trae_upstream_error', code: 'trae_error' } })}\n\n`;
 }
 
-/**
- * Trae 的 `token_usage` → OpenAI 形状的 usage。**缓存字段必须做字段名映射，不能只做放行**：Trae 原生叫
- * `cache_read_input_tokens`，而 pi-ai 只认 `prompt_tokens_details.cached_tokens`。原样透传，DSH 侧读不到、
- * 「缓存命中」恒为 0——看起来像上游没缓存，实际是中间这层把字段名丢了。
- * 口径是 OpenAI 口径（`prompt_tokens` 含缓存）：同一份 prompt 连发两次，`prompt_tokens` 恒为 9224 而
- * `cache_read_input_tokens` 从 5248 涨到 9216。上游改成 Anthropic 口径时必须跟着改，否则 pi-ai 的
- * `input = prompt_tokens - cacheRead - cacheWrite` 会重复扣减。没给缓存字段时**不产生** `prompt_tokens_details`。
- */
-export function mapTraeTokenUsage(data: any): any | null {
-  if (!data || typeof data !== 'object' || Array.isArray(data) || typeof data.prompt_tokens !== 'number') {
-    return null;
-  }
-  // 负数 / NaN 一律当成「上游没说」：混进 usage 会让 pi-ai 的减法算出负的 input。
-  const counter = (value: any): number | undefined =>
-    typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
-  const cacheRead = counter(data.cache_read_input_tokens);
-  const cacheWrite = counter(data.cache_creation_input_tokens);
-  const details: any = {};
-  if (cacheRead !== undefined) details.cached_tokens = cacheRead;
-  if (cacheWrite !== undefined) details.cache_write_tokens = cacheWrite;
-
-  return {
-    prompt_tokens: data.prompt_tokens,
-    completion_tokens: data.completion_tokens,
-    total_tokens: data.total_tokens,
-    ...(typeof data.reasoning_tokens === 'number' ? { completion_tokens_details: { reasoning_tokens: data.reasoning_tokens } } : {}),
-    ...(Object.keys(details).length > 0 ? { prompt_tokens_details: details } : {}),
-  };
-}
-
-export interface ChatProbeResult {
-  ok: boolean;
-  code: string;
-  /** `device`：上游拒绝这套「客户端 + 设备号」（4011），换模型也没用；`model`：候选模型都不认这份请求。 */
-  reason: 'device' | 'model';
-}
-
-/**
- * 探测候选顺序：官方 DeepSeek 排前面。第三方模型（`Kuka-T` 等）实测回 `4001 param is invalid`——
- * 那是模型自己的参数要求不同，不代表设备被拒，照它的结果换设备号是瞎折腾。
- */
-function probeCandidates(models: TraeModelConfig[]): TraeModelConfig[] {
-  const usable = models.filter((item) => item.maxModelName || item.devModelName);
-  const preferred = usable.filter((item) => /deepseek/iu.test(item.id));
-  const rest = usable.filter((item) => !preferred.includes(item));
-  return [...preferred, ...rest].slice(0, PROBE_MODEL_ATTEMPTS);
-}
-
-/** 发一次最小对话，只读到第一帧。 */
-async function probeOnce(credential: any, model: TraeModelConfig): Promise<{ ok: boolean; code: string }> {
-  const body = buildTraeBody(
-    { model: model.id, messages: [{ role: 'user', content: 'ping' }], stream: true },
-    crypto.randomUUID(),
-    model.maxModelName || model.devModelName || null,
-  );
-  const response = await fetch(`${CHAT_BASE}${CHAT_PATH}`, {
-    method: 'POST',
-    headers: traeHeaders(credential),
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
-  });
-  if (!response.ok) {
-    await response.text().catch(() => '');
-    return { ok: false, code: `http_${response.status}` };
-  }
-
-  const decoder = new TextDecoder('utf-8');
-  let buffer = '';
+function errorFromResponse(status: number, text: string) {
   try {
-    for await (const chunk of response.body!) {
-      buffer += decoder.decode(chunk, { stream: true });
-      if (buffer.includes('event:output')) return { ok: true, code: '' };
-      const code = /"code":(\d+)/u.exec(buffer);
-      if (code && buffer.includes('event:error')) return { ok: false, code: code[1] };
-      // 只回 done、没有 output 也算不通：空答说明上游没真干活。
-      if (buffer.includes('event:done')) return { ok: false, code: 'no_output' };
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === 'object') {
+      const detail = errorOfData(parsed);
+      return detail;
     }
-  } finally {
-    // 提前 return 时要主动断流，否则这条上游连接会一直挂着；已被迭代器关掉时 cancel 会抛，忽略即可。
-    try {
-      await response.body?.cancel();
-    } catch {
-      /* 流已经关了 */
-    }
+  } catch {
+    /* 非 JSON 错误体 */
   }
-  return { ok: false, code: 'no_output' };
+  return { code: '', message: text || `HTTP ${status}` };
 }
 
-/**
- * 用一次最小对话验证「这套凭据 + 凭据里的设备号」真能不能说话。
- *
- * **账号接口测不出来**：签到 / 额度 / 模型目录对不被上游接受的设备号一律放行——2026-12-14 的
- * tr-5 就是余额 1500、目录 19 个都正常，一对话全是 `4011`（文案写 rate limit，实为设备准入）。
- * 判据只能靠真发一次请求、读到 `event:output` 才算过；模型本身的错（4001）要换下一个模型再测。
- */
-export async function probeChatCapability(credential: any): Promise<ChatProbeResult> {
-  const candidates = probeCandidates(await fetchModels(credential));
-  if (candidates.length === 0) throw new Error('Trae 模型目录里没有带变体的模型，没法验证对话');
+// ---------------------------------------------------------------------------
+// 对话
+// ---------------------------------------------------------------------------
 
-  let lastCode = '';
-  for (const model of candidates) {
-    const result = await probeOnce(credential, model);
-    if (result.ok) return { ok: true, code: '', reason: 'model' };
-    // 4011 就是「我不服务你」（上限/设备/版本都回它），换模型不会变。
-    if (result.code === '4011') return { ok: false, code: result.code, reason: 'device' };
-    lastCode = result.code;
-  }
-  return { ok: false, code: lastCode || 'no_output', reason: 'model' };
-}
-
-/** 账号版的探测：先拿可用凭据（快过期会顺带刷新并写回），再验对话。 */
-export async function probeAccountChat(account: Account): Promise<ChatProbeResult> {
-  const credential = await usableCredential(account, refreshTraeCredential);
-  return probeChatCapability(credential);
-}
-
-/** 把一次对话补全转发给 Trae，再按 OpenAI 形状吐回来。流式给 generator、非流式给聚合好的 JSON，失败抛 `UpstreamError` 让路由层改账号状态——通道不碰 HTTP 响应。
- * **Trae 不回报单次请求花了多少积分**（token 数它报），所以账本里 `credit` 恒为 `null`。 */
 export async function chatTrae(account: Account, request: ChatRequest): Promise<ChatOutcome> {
   const started = Date.now();
-  const payload = request.body;
-  const requestedModel = traeModelName(payload.model);
-  const sessionId = crypto.randomUUID();
+  const payload = request.body || {};
+  const requestedModel = typeof payload.model === 'string' ? payload.model : '';
+  if (!requestedModel) throw new UpstreamError(400, '缺少 model', { code: 'trae_invalid_request' });
   const completionId = `chatcmpl-tre-${crypto.randomUUID().replace(/-/gu, '').slice(0, 20)}`;
   const wantsStream = payload.stream !== false;
 
-  // 上游模型名（带 `__max`/`__dev` 后缀）。取不到就当没有——退回默认模型，至少请求能成。
-  let variant: string | null = null;
-  try {
-    const cred = await usableCredential(account, refreshTraeCredential);
-    variant = await traeVariantModelName(cred, requestedModel);
-  } catch (error: any) {
-    log(`trae 取模型变体名失败，本次按默认模型发：${error.message}`);
-  }
-
-  // 客户端断开就掐掉上游；没给信号时按 10 分钟兜底。
-  const timeout = AbortSignal.timeout(UPSTREAM_TIMEOUT_MS);
+  const timeout = AbortSignal.timeout(CHAT_TIMEOUT_MS);
   const signal = request.signal ? AbortSignal.any([request.signal, timeout]) : timeout;
 
-  // body 每次现建：`buildTraeBody` 里带了时间戳一类的字段，重试时复用会带上旧值。
-  const callUpstream = (credential: any) =>
-    fetch(`${CHAT_BASE}${CHAT_PATH}`, {
-      method: 'POST',
-      headers: traeHeaders(credential),
-      body: JSON.stringify(buildTraeBody(payload, sessionId, variant)),
-      signal,
-    });
-
-  // 凭据拿不到就直接抛，而且保留 `permanent`——裸 Error 冒到路由层会被当成默认 502，
-  // 而 502 不改账号状态，于是过期的号永远显示「就绪」。
-  let credential: any;
-  try {
-    credential = await usableCredential(account, refreshTraeCredential);
-  } catch (error: any) {
-    log(`trae chat credential error: ${error.message}`);
-    throw asCredentialError(error, 'Trae 凭据不可用') ?? new UpstreamError(502, error.message, { code: 'trae_no_credential' });
-  }
-  let upstream: Response;
-  try {
-    upstream = await callUpstream(credential);
-  } catch (error: any) {
-    log(`trae chat transport error: ${error.message}`);
-    throw new UpstreamError(502, `Trae upstream transport error: ${error.message}`, { code: 'trae_transport' });
-  }
-
-  if (upstream.status === 401) {
-    log('trae chat got 401; refreshing credential and retrying once');
-    await upstream.text().catch(() => '');
-    // 必须强制刷新：本地有效期没到时，读回来的还是同一枚被拒的令牌。
+  const credentialFor = async (forceRefresh = false) => {
     try {
-      credential = await usableCredential(account, refreshTraeCredential, { forceRefresh: true });
+      return await usableCredential(account, refreshTraeCredential, forceRefresh ? { forceRefresh: true } : {});
     } catch (error: any) {
-      log(`trae chat credential refresh error: ${error.message}`);
+      log(`trae chat credential error: ${error.message}`);
       throw asCredentialError(error, 'Trae 凭据不可用') ?? new UpstreamError(502, error.message, { code: 'trae_no_credential' });
     }
+  };
+
+  const prepare = async (credential: any) => {
     try {
-      upstream = await callUpstream(credential);
+      const built = await buildAgentRequestBody(account, credential, payload);
+      const encrypted = masticateEncrypt(JSON.stringify(built.body));
+      return {
+        body: encrypted.body,
+        headers: traeHeaders(credential, { pin: encrypted.pin, requestedAt: encrypted.requestedAt }),
+        allowedNames: built.allowedNames,
+      };
     } catch (error: any) {
-      throw new UpstreamError(502, `Trae upstream transport error after refresh: ${error.message}`, { code: 'trae_transport' });
+      if (error instanceof UpstreamError) throw error;
+      throw new UpstreamError(502, `Trae 请求构造失败：${error.message}`, { code: 'trae_prepare' });
     }
+  };
+
+  const send = async (headers: Record<string, string>, body: string) => {
+    try {
+      return await fetch(`${AGENT_BASE}${CREATE_TASK_PATH}`, { method: 'POST', headers, body, signal });
+    } catch (error: any) {
+      log(`trae chat transport error: ${error.message}`);
+      throw new UpstreamError(502, `Trae 请求发送失败：${error.message}`, { code: 'trae_transport' });
+    }
+  };
+
+  let credential = await credentialFor();
+  let prepared = await prepare(credential);
+  let response = await send(prepared.headers, prepared.body);
+
+  if (response.status === 401) {
+    log('trae chat got 401; refreshing credential and retrying once');
+    await response.text().catch(() => '');
+    credential = await credentialFor(true);
+    prepared = await prepare(credential);
+    response = await send(prepared.headers, prepared.body);
   }
 
-  if (!upstream.ok) {
-    const text = (await upstream.text().catch(() => '')).slice(0, 2000);
-    log(`trae chat upstream http ${upstream.status}: ${text.slice(0, 400)}`);
-    throw new UpstreamError(upstream.status, `Trae upstream http ${upstream.status}: ${text}`, {
-      code: `trae_${upstream.status}`,
-      retryAt: retryAfterAt(upstream.headers.get('retry-after')),
+  if (!response.ok) {
+    const text = (await response.text().catch(() => '')).slice(0, 2000);
+    log(`trae chat upstream http ${response.status}: ${text.slice(0, 400)}`);
+    const detail = errorFromResponse(response.status, text);
+    throw new UpstreamError(response.status, `Trae upstream http ${response.status}: ${text}`, {
+      code: detail.code ? `trae_${response.status}_${detail.code}` : `trae_${response.status}`,
     });
   }
+  if (!response.body) throw new UpstreamError(502, 'Trae 响应没有 body', { code: 'trae_empty_response' });
 
-  const splitter = frameSplitter();
-  const decoder = new TextDecoder('utf-8');
   let usage: any = null;
-  let upstreamError: string | null = null;
-  let sawToolCall = false;
-  let sawContent = false;
-
-  /**
-   * Trae 的 SSE 事件 → OpenAI delta。这段规则只写一份、流式和非流式共用——两边各写一遍的话，
-   * 改一处忘一处，表现是「流式正常、非流式少一段 content」这种很难查的不一致。
-   */
-  const translate = (frame: string): { delta?: any; error?: string } | null => {
-    const { event, data } = parseFrame(frame);
-    if (event === 'error') {
-      return { error: data && data.message ? String(data.message) : 'Trae upstream error' };
-    }
-    if (event === 'token_usage') {
-      // 映射抽成纯函数 `mapTraeTokenUsage`：能被测试直接喂真实 payload、不用起假上游，
-      // 缓存字段名那个坑（不对就静默为 0）正是靠那条测试钉住的。
-      const mapped = mapTraeTokenUsage(data);
-      if (mapped) usage = mapped;
-      return null;
-    }
-    if (event !== 'output' || !data || typeof data !== 'object') return null;
-
-    const delta: any = {};
-    if (typeof data.reasoning_content === 'string' && data.reasoning_content !== '') {
-      delta.reasoning_content = data.reasoning_content;
-    }
-    if (typeof data.response === 'string' && data.response !== '') {
-      delta.content = data.response;
-      sawContent = true;
-    }
-    if (Array.isArray(data.tool_calls) && data.tool_calls.length > 0) {
-      const calls: any[] = [];
-      for (const call of data.tool_calls) {
-        if (!call || typeof call !== 'object') continue;
-        const fn = call.function_call || call.function || {};
-        const entry: any = { index: typeof call.index === 'number' ? call.index : 0 };
-        if (typeof call.id === 'string' && call.id !== '') {
-          entry.id = call.id;
-          entry.type = 'function';
-        }
-        const functionDelta: any = {};
-        if (typeof fn.name === 'string' && fn.name !== '') functionDelta.name = fn.name;
-        if (typeof fn.arguments === 'string' && fn.arguments !== '') functionDelta.arguments = fn.arguments;
-        if (Object.keys(functionDelta).length > 0) entry.function = functionDelta;
-        if (entry.id || Object.keys(functionDelta).length > 0) calls.push(entry);
-        if (entry.id) sawToolCall = true;
-      }
-      if (calls.length > 0) delta.tool_calls = calls;
-    }
-    return Object.keys(delta).length > 0 ? { delta } : null;
+  const onStreamUsage = (next: any) => {
+    usage = next;
   };
-
-  /** 读上游的帧并翻译。只会被下面两个分支里的一个消费，不会重复读流。 */
-  async function* frames(): AsyncGenerator<{ delta?: any; error?: string }> {
-    try {
-      for await (const chunk of upstream.body!) {
-        for (const frame of splitter.push(decoder.decode(chunk, { stream: true }))) {
-          const item = translate(frame);
-          if (item) yield item;
-        }
-      }
-      for (const frame of splitter.push(decoder.decode())) {
-        const item = translate(frame);
-        if (item) yield item;
-      }
-      for (const frame of splitter.flush()) {
-        const item = translate(frame);
-        if (item) yield item;
-      }
-    } catch (error: any) {
-      log(`trae chat stream error: ${error.message}`);
-      yield { error: error.message };
-    }
-  }
-
-  /** 记账回调 + 收尾日志。`usage` 里没有 `credit`——Trae 不报单次积分。 */
-  const settle = (status: string) => {
-    request.onUsage?.(usage);
-    log(
-      `trae chat done account=${account.id} model=${requestedModel} content=${sawContent} tools=${sawToolCall} status=${status} ${Date.now() - started}ms`,
-    );
-  };
+  const bodyStream = readAgentEvents(response.body, prepared.allowedNames, onStreamUsage);
 
   if (wantsStream) {
     const stream = (async function* (): AsyncGenerator<string> {
-      let failed = false;
-      for await (const item of frames()) {
-        if (item.error) {
-          upstreamError = item.error;
-          failed = true;
-          // 头早就发出去了，只能往流里写一个 error 帧再断——不能改成 500。
-          yield openAiErrorChunk(completionId, requestedModel, item.error);
-          continue;
+      let sawToolCall = false;
+      try {
+        for await (const event of bodyStream) {
+          if (event.type === 'delta') {
+            const delta: any = {};
+            if (event.reasoning) delta.reasoning_content = event.reasoning;
+            if (event.content) delta.content = event.content;
+            if (Object.keys(delta).length) yield openAiChunk(completionId, requestedModel, delta);
+            continue;
+          }
+          for (const call of event.toolCalls) {
+            sawToolCall = true;
+            yield openAiChunk(completionId, requestedModel, {
+              tool_calls: [{ index: call.index, id: call.id, type: 'function', function: call.function }],
+            });
+          }
+          yield openAiChunk(completionId, requestedModel, {}, event.finishReason);
+          if (event.usage) {
+            yield `data: ${JSON.stringify({
+              id: completionId,
+              object: 'chat.completion.chunk',
+              created: Math.floor(Date.now() / 1000),
+              model: requestedModel,
+              choices: [],
+              usage: event.usage,
+            })}\n\n`;
+          }
+          yield 'data: [DONE]\n\n';
         }
-        if (item.delta) yield openAiChunk(completionId, requestedModel, item.delta);
-      }
-      if (!failed) {
-        const finishReason = sawToolCall ? 'tool_calls' : 'stop';
-        // 按 OpenAI 的标准顺序：先 finish 帧，再是 `choices` 为空的 usage 帧，最后是哨兵。
-        yield openAiChunk(completionId, requestedModel, {}, finishReason);
-        if (usage) {
-          yield `data: ${JSON.stringify({
-            id: completionId,
-            object: 'chat.completion.chunk',
-            created: Math.floor(Date.now() / 1000),
-            model: requestedModel,
-            choices: [],
-            usage,
-          })}\n\n`;
+      } catch (error: any) {
+        if (error?.name === 'AgentStreamError') {
+          log(`trae chat stream error: ${error.message}${error.code ? ` (code ${error.code})` : ''}`);
+          yield openAiErrorChunk(error.message);
+          yield 'data: [DONE]\n\n';
+        } else {
+          log(`trae chat stream error: ${error.message}`);
+          throw error;
         }
+      } finally {
+        request.onUsage?.(usage);
+        log(
+          `trae chat done account=${account.id} model=${requestedModel} tools=${sawToolCall} status=done ${Date.now() - started}ms`,
+        );
       }
-      yield 'data: [DONE]\n\n';
-      settle(upstreamError ? 'error' : '200');
     })();
     return {
       kind: 'stream',
@@ -592,50 +966,110 @@ export async function chatTrae(account: Account, request: ChatRequest): Promise<
     };
   }
 
-  // 非流式：上游只肯流式返回，所以完整 JSON 是在这里聚合出来的。
-  const collectedContent: string[] = [];
-  const collectedReasoning: string[] = [];
-  const collectedToolCalls: any[] = [];
-  for await (const item of frames()) {
-    if (item.error) {
-      upstreamError = item.error;
-      continue;
-    }
-    const delta = item.delta;
-    if (!delta) continue;
-    if (typeof delta.content === 'string') collectedContent.push(delta.content);
-    if (typeof delta.reasoning_content === 'string') collectedReasoning.push(delta.reasoning_content);
-    if (Array.isArray(delta.tool_calls)) {
-      for (const call of delta.tool_calls) {
-        const index = typeof call.index === 'number' ? call.index : 0;
-        const slot = collectedToolCalls[index] || (collectedToolCalls[index] = { id: '', type: 'function', function: { name: '', arguments: '' } });
-        if (call.id) slot.id = call.id;
-        if (call.function && call.function.name) slot.function.name += call.function.name;
-        if (call.function && call.function.arguments) slot.function.arguments += call.function.arguments;
+  const content: string[] = [];
+  const reasoning: string[] = [];
+  let final: AgentFinal | null = null;
+  try {
+    for await (const event of bodyStream) {
+      if (event.type === 'delta') {
+        if (event.content) content.push(event.content);
+        if (event.reasoning) reasoning.push(event.reasoning);
+      } else {
+        final = event;
       }
     }
+  } catch (error: any) {
+    if (error?.name === 'AgentStreamError') {
+      log(`trae chat failed account=${account.id} model=${requestedModel}: ${error.message}`);
+      throw new UpstreamError(502, error.message, { code: 'trae_upstream_error' });
+    }
+    throw error;
+  } finally {
+    request.onUsage?.(usage);
   }
-  if (upstreamError) {
-    // 这里还没往客户端写过一个字节，所以能老老实实回 502（流式那边已经写了头，只能往流里塞 error 帧）。
-    log(`trae chat failed account=${account.id} model=${requestedModel}: ${upstreamError.slice(0, 300)}`);
-    settle('error');
-    throw new UpstreamError(502, upstreamError, { code: 'trae_upstream_error' });
-  }
-  const toolCalls = collectedToolCalls.filter(Boolean);
-  const message = {
+  if (!final) throw new UpstreamError(502, 'Trae 流没有正常结束', { code: 'trae_upstream_error' });
+  const toolCalls = final.toolCalls.map((call) => ({
+    id: call.id,
+    type: call.type,
+    function: call.function,
+  }));
+  const message: any = {
     role: 'assistant',
-    content: collectedContent.join(''),
-    ...(collectedReasoning.length ? { reasoning_content: collectedReasoning.join('') } : {}),
+    content: content.join(''),
+    ...(reasoning.length ? { reasoning_content: reasoning.join('') } : {}),
     ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
   };
-  const body = {
+  const result = {
     id: completionId,
     object: 'chat.completion',
     created: Math.floor(Date.now() / 1000),
     model: requestedModel,
-    choices: [{ index: 0, message, finish_reason: toolCalls.length ? 'tool_calls' : 'stop' }],
-    ...(usage ? { usage } : {}),
+    choices: [{ index: 0, message, finish_reason: final.finishReason }],
+    ...(final.usage ? { usage: final.usage } : {}),
   };
-  settle('200');
-  return { kind: 'json', status: 200, body };
+  log(`trae chat done account=${account.id} model=${requestedModel} content=${content.join('').length > 0} tools=${toolCalls.length} status=200 ${Date.now() - started}ms`);
+  return { kind: 'json', status: 200, body: result };
+}
+
+// ---------------------------------------------------------------------------
+// 探测 / 登录后验证
+// ---------------------------------------------------------------------------
+
+export async function probeChatCapability(credential: any): Promise<ChatProbeResult> {
+  const { fetchModels } = await import('./models.ts');
+  const models = await fetchModels(credential);
+  const model = models.find((item) => /deepseek/iu.test(item.id)) || models[0];
+  if (!model) return { ok: false, code: 'no_model', reason: 'model' };
+  const accountLike = {
+    id: String(credential.userId || 'probe'),
+    profile: { uid: credential.userId },
+  } as unknown as Account;
+  const built = await buildAgentRequestBody(accountLike, credential, {
+    model: model.id,
+    messages: [{ role: 'user', content: 'ping' }],
+    stream: true,
+  });
+  const encrypted = masticateEncrypt(JSON.stringify(built.body));
+  const headers = traeHeaders(credential, { pin: encrypted.pin, requestedAt: encrypted.requestedAt });
+  let response: Response;
+  try {
+    response = await fetch(`${AGENT_BASE}${CREATE_TASK_PATH}`, {
+      method: 'POST',
+      headers,
+      body: encrypted.body,
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+    });
+  } catch (error: any) {
+    throw new UpstreamError(502, `Trae 探测请求失败：${error.message}`, { code: 'trae_transport' });
+  }
+  if (!response.ok) {
+    const text = (await response.text().catch(() => '')).slice(0, 1000);
+    const detail = errorFromResponse(response.status, text);
+    const access = response.status === 403 || response.status === 401 || detail.code === '4011' || /access_rejected/iu.test(text);
+    return {
+      ok: false,
+      code: detail.code || `http_${response.status}`,
+      reason: access ? 'access' : 'model',
+    };
+  }
+  try {
+    let sawContent = false;
+    for await (const event of readAgentEvents(response.body!, built.allowedNames, () => {})) {
+      if (event.type === 'delta' && (event.content || event.reasoning)) sawContent = true;
+      if (event.type === 'final') {
+        if (sawContent || event.toolCalls.length > 0) return { ok: true, code: '', reason: 'model' };
+      }
+    }
+    return { ok: sawContent, code: sawContent ? '' : 'no_output', reason: 'model' };
+  } catch (error: any) {
+    if (error?.name === 'AgentStreamError') {
+      return { ok: false, code: error.code || 'stream_error', reason: 'access' };
+    }
+    throw error;
+  }
+}
+
+export async function probeAccountChat(account: Account): Promise<ChatProbeResult> {
+  const credential = await usableCredential(account, refreshTraeCredential);
+  return probeChatCapability(credential);
 }

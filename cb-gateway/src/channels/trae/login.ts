@@ -14,12 +14,10 @@ import type { LoginResult, TraeCredential } from '../../types.ts';
 import { STATE_DIR } from '../../shared/paths.ts';
 import { writeFileAtomic } from '../../shared/atomic-write.ts';
 import { jwtExpiry, mintSelfDeviceId, ACCOUNT_BASE, TRAE_BUILD_VERSION, TRAE_CLIENT_ID, TRAE_CLIENT_VERSION, CONSOLE_BASE } from './auth.ts';
-import { probeChatCapability, type ChatProbeResult } from './upstream.ts';
+import { probeChatCapability } from './upstream.ts';
 
 /** 换令牌的超时。比 `TIMEOUT_MS` 长：上游要签发一对密钥，实测比普通请求慢好几倍。 */
 const EXCHANGE_TIMEOUT_MS = 60_000;
-/** 登录收尾最多抽几次设备号。实测可用率约 1/5~1/3，8 次全不中不到 5%。 */
-const DEVICE_PROBE_ATTEMPTS = 8;
 // 下面几个渠道串取自客户端自己的登录日志（main.log 的 `OAuthenticator# openLogin getLoginUrl`）。
 // 服务端按它们分支，填错会卡在授权页的「认证中」，所以必须和当前客户端保持一致。
 const APP_TYPE = 'stable';
@@ -339,41 +337,24 @@ function save({ result, keyPair, identity, userHint }: {
 }
 
 /**
- * 登录完成 ≠ 能用：自造设备号是随机抽的，上游会挑号——不认就回 `code 4011`，文案却写 rate limit。
- * 抽到被拒的号时账号看起来一切正常（余额、模型目录、签到接口都通），只有对话崩，极难定位。
- * 所以在**落库之前**真发一次请求验掉，不行就重抽。
- *
- * `checkinDeviceId`（aha 注册的真号）是设备自己注册来的，不参与抽签，直接放行。
+ * 登录完成 ≠ 对话可用：新协议同样在真实请求里才暴露 4011 / access_rejected。
+ * 用新版 create_agent_task 发一次最小对话验证；失败不阻止落库（凭据本身可能是好的），
+ * 但要把原因打清楚，别让它以后表现成「登录成功却永远对话失败」。
  */
-async function ensureChatReadyDeviceId(credential: TraeCredential): Promise<TraeCredential> {
-  if (credential.checkinDeviceId) return credential;
-  let deviceId = credential.selfDeviceId;
-
-  for (let attempt = 1; attempt <= DEVICE_PROBE_ATTEMPTS; attempt += 1) {
-    let result: ChatProbeResult;
-    try {
-      result = await probeChatCapability({ ...credential, selfDeviceId: deviceId });
-    } catch (error: any) {
-      // 探测本身挂了（网络、目录接口）不能当成「号不行」——照常登录，别为一次网络抖动耽误有效凭据。
-      console.log(`[trae] 设备号验证跳过：${error.message}`);
-      return credential;
-    }
+async function ensureChatReady(credential: TraeCredential): Promise<TraeCredential> {
+  try {
+    const result = await probeChatCapability(credential);
     if (result.ok) {
-      console.log(`[trae] 设备号 ${deviceId} 对话验证通过（第 ${attempt} 次）`);
-      return { ...credential, selfDeviceId: deviceId };
-    }
-    if (result.reason !== 'device') {
-      // 模型侧的错（4001 之类）换设备号换不出来，别拿它当判据反复抽号。
-      console.log(`[trae] 对话验证没做成（code ${result.code}，模型侧），设备号保持 ${deviceId}`);
+      console.log('[trae] 对话验证通过');
       return credential;
     }
-    console.log(`[trae] 设备号 ${deviceId} 不被上游接受（code ${result.code}），换号重试 ${attempt}/${DEVICE_PROBE_ATTEMPTS}`);
-    deviceId = mintSelfDeviceId();
+    console.log(
+      `[trae] 对话验证未通过（code ${result.code}，${result.reason === 'access' ? '上游拒绝访问' : '模型侧错误'}）；凭据仍会保存`,
+    );
+  } catch (error: any) {
+    console.log(`[trae] 对话验证跳过：${error.message}`);
   }
-
-  // 全都不中：如实登录成功（凭据本身是有效的），但把结论说清楚，别让它以后表现成「莫名限流」。
-  console.log(`[trae] 警告：${DEVICE_PROBE_ATTEMPTS} 个设备号都没通过对话验证，去账号页点「换设备号」再试`);
-  return { ...credential, selfDeviceId: deviceId };
+  return credential;
 }
 
 /**
@@ -481,7 +462,7 @@ export async function runTraeLogin(
   const result = await exchangeToken({ code: callback.code, verifier, keyPair, identity, host: callback.host });
   let credential = save({ result, keyPair, identity, userHint: callback });
   console.log('正在验证设备号能不能对话…');
-  credential = await ensureChatReadyDeviceId(credential);
+  credential = await ensureChatReady(credential);
   console.log('\n登录成功');
   console.log('  userId    : ' + credential.userId);
   console.log('  token 到期: ' + new Date(credential.expiresAt).toLocaleString('zh-CN'));

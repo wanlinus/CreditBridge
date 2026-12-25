@@ -27,8 +27,8 @@ export const traeChannel = defineChannel({
   // `appVersion` = `appVersion`（账号接口的 `x-app-version`）。桌面端还在往前更新，不能写死，升级后回来同步。
   identity: {
     clientVersion: '1.107.1',
-    channelVersion: '2.3.116726',
-    appVersion: '3.4.33',
+    channelVersion: '2.3.124243',
+    appVersion: '3.4.44',
   },
 
   async fetchIdentity() {
@@ -67,19 +67,15 @@ export const traeChannel = defineChannel({
     };
   },
 
-  /**
-   * 凭据还能不能用：先读一次签到状态，再验一次对话。
-   * **只读签到不够**——账号接口对不被接受的设备号一律放行，坏号只会在对话时以
-   * `4011`（文案写 rate limit，实为设备准入）暴露，用户点「检测」时却看到「就绪」。
-   */
+  /** 凭据还能不能用：先读一次签到状态，再用新版 create_agent_task 真发一次最小对话。 */
   async probe(account) {
     await getCheckinStatus(account);
     const chat = await probeAccountChat(account);
     if (!chat.ok) {
       throw new Error(
-        chat.reason === 'device'
-          ? `对话验证未通过（code ${chat.code}）：上游不接受这个设备号，去账号页点「换设备号」再试`
-          : `对话验证没做成（code ${chat.code}）：上游对候选模型都回了错，换设备号大概率也没用`,
+        chat.reason === 'access'
+          ? `对话验证未通过（code ${chat.code}）：上游拒绝了这次访问，通常是账号或出口被风控`
+          : `对话验证没做成（code ${chat.code}）：上游对候选模型都回了错`,
       );
     }
     return {
