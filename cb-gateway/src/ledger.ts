@@ -2,7 +2,7 @@
 // 2026-11-22 曾拆成 `ledger/` 下 4 个文件又合回来（拆完 record.ts 只剩 35 行代码）；文件长是因为注释，不是逻辑复杂。
 // 三段职责：写入口 `recordChatUsage` · 汇总 `usageSummary` · 单日 `usageHourly`（`pricingRows` 两条读路径共用）。
 import { log } from './logger.ts';
-import { beijingDate, beijingHour, beijingMidnight, beijingToday, beijingWeekday } from './shared/clock.ts';
+import { USAGE_WINDOW_DAYS, usageWindowStart, beijingDate, beijingHour, beijingMidnight, beijingToday, beijingWeekday } from './shared/clock.ts';
 import {
   CACHE_ESTIMATE_FALLBACK_RATE,
   CACHE_ESTIMATED_PROVIDERS,
@@ -162,8 +162,7 @@ export async function usageSummary(options: { provider?: string | null; account?
   const oldestDay = todaySince - (DAYS - 1) * 86400000;
 
   // 总量类聚合的窗口：近 30 个本地日历日（**含今天的第 30 天**），按日历日切边界才不会随运行时刻漂。
-  const WINDOW_DAYS = 30;
-  const windowSince = todaySince - (WINDOW_DAYS - 1) * 86400000;
+  const windowSince = usageWindowStart(todaySince);
 
   for (const group of usageDailyGroups(filter, oldestDay)) {
     const bucket = dayBuckets.get(group.day);
@@ -190,21 +189,27 @@ export async function usageSummary(options: { provider?: string | null; account?
   const durations = usageDurations(filter, todaySince);
   const todayRaw = usageTotals(filter, todaySince);
   const todayPricing = pricingRows(filter, todaySince);
+  let assumedTokens = 0;
+  let estimatedInput = 0;
+  for (const row of todayPricing.rows) {
+    assumedTokens += row.assumedCached;
+    if (row.assumedCached > 0) estimatedInput += row.promptTokens;
+  }
   const today = {
     ...todayRaw,
     statusCounts: usageStatusCounts(filter, todaySince),
     medianDurationMs: durations.length
-      ? [...durations].sort((a, b) => a - b)[Math.floor(durations.length / 2)]
+      ? durations.sort((a, b) => a - b)[Math.floor(durations.length / 2)]
       : null,
     // 缓存命中率的口径，**和账本里的 `cachedTokens` 不是一回事**：`rate` 排除「不报缓存的通道」（Trae 报 0 会把整体从 99% 拉到 84%，那是数据缺口不是事实），`measuredRate` 是含它们的旧口径。
     cacheHit: {
       rate: todayPricing.rate,
       measuredRate: todayRaw.promptTokens > 0 ? todayRaw.cachedTokens / todayRaw.promptTokens : null,
       // **生效的缓存量** = 上游原值 + 推算部分。卡片上「省下 X」要读这个：命中率排除了 Trae，省下的量也得同一个口径，否则两个数对不上。
-      effectiveCachedTokens: todayRaw.cachedTokens + todayPricing.rows.reduce((sum, row) => sum + row.assumedCached, 0),
+      effectiveCachedTokens: todayRaw.cachedTokens + assumedTokens,
       estimated: {
-        cachedTokens: todayPricing.rows.reduce((sum, row) => sum + row.assumedCached, 0),
-        promptTokens: todayPricing.rows.reduce((sum, row) => sum + (row.assumedCached > 0 ? row.promptTokens : 0), 0),
+        cachedTokens: assumedTokens,
+        promptTokens: estimatedInput,
         rate: todayPricing.rate ?? CACHE_ESTIMATE_FALLBACK_RATE,
         providers: [...CACHE_ESTIMATED_PROVIDERS],
       },
@@ -251,7 +256,7 @@ export async function usageSummary(options: { provider?: string | null; account?
 
   return {
     /** `totals` / `byModel` / `byAccount` 覆盖的时间窗。界面拿它拼文案（「近 30 天」），不要在前端写死天数。 */
-    window: { days: WINDOW_DAYS, since: windowSince },
+    window: { days: USAGE_WINDOW_DAYS, since: windowSince },
     totals: { ...totals, credits: round(totals.credits) },
     today: { ...today, credits: round(today.credits) },
     /**

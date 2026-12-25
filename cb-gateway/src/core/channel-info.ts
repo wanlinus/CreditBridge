@@ -36,7 +36,7 @@ export function capabilitiesOf(channel: Channel): ChannelCapabilities {
 }
 
 /** 优先 `ready`（坏凭据的号只回 401），其次第一个，都没有是 `null`。 */
-export function primaryAccountOf(channelId: string): Account | null {
-  const accounts = accountsOf(channelId);
+export function primaryAccountOf(channelId: string, groups?: Map<string, Account[]>): Account | null {
+  const accounts = groups ? groups.get(channelId) ?? [] : accountsOf(channelId);
   return accounts.find((account) => account.status === 'ready') ?? accounts[0] ?? null;
 }

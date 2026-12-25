@@ -30,6 +30,8 @@ defineProps<{
   border-radius: var(--radius);
   box-shadow: var(--shadow);
   padding: 14px 16px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .label {
@@ -39,7 +41,8 @@ defineProps<{
 }
 
 .value {
-  font-size: 22px;
+  font-size: clamp(20px, 1.85vw, 25px);
+  line-height: 1.4;
   font-weight: 600;
   letter-spacing: -0.3px;
   font-variant-numeric: tabular-nums;
@@ -48,6 +51,6 @@ defineProps<{
 .note {
   color: var(--muted);
   font-size: 12px;
-  margin-top: 3px;
+  margin-top: 6px;
 }
 </style>

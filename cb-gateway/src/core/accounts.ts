@@ -37,10 +37,19 @@ export function accountsOf(channelId: string): Account[] {
   return [...ensureLoaded().values()].filter((item) => item.channelId === channelId).sort((a, b) => a.seq - b.seq);
 }
 
-export function listAccounts(channelIds: readonly string[]): Account[] {
-  const out: Account[] = [];
-  for (const channelId of channelIds) out.push(...accountsOf(channelId));
-  return out;
+export function accountsByChannel(): Map<string, Account[]> {
+  const groups = new Map<string, Account[]>();
+  for (const account of ensureLoaded().values()) {
+    const group = groups.get(account.channelId);
+    if (group) group.push(account);
+    else groups.set(account.channelId, [account]);
+  }
+  for (const group of groups.values()) group.sort((a, b) => a.seq - b.seq);
+  return groups;
+}
+
+export function listAccounts(channelIds: readonly string[], groups = accountsByChannel()): Account[] {
+  return channelIds.flatMap(id => groups.get(id) ?? []);
 }
 
 export function getAccount(id: string): Account | undefined {

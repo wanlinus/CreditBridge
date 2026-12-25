@@ -70,3 +70,9 @@ export function beijingDate(at: number): string {
   const shifted = new Date(at + 8 * 3600000);
   return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, '0')}-${String(shifted.getUTCDate()).padStart(2, '0')}`;
 }
+
+export const USAGE_WINDOW_DAYS = 30;
+
+export function usageWindowStart(today: number): number {
+  return today - (USAGE_WINDOW_DAYS - 1) * 86400000;
+}

@@ -3,7 +3,13 @@
 // 钉的是「不报错只错数字」那一类：字段读到上一层、协议过滤放在继承上限之后、
 // cookie 删除被忽略、余额读成 `balance` 少四成——这些都能过类型检查。
 // 协议事实见 `private/docs/protocols/loomy-2.0.md`。
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { check, section, done } from './_helpers.mjs';
+
+const tempData = fs.mkdtempSync(path.join(os.tmpdir(), 'cb-loomy-'));
+process.env.QB_DATA_DIR = tempData;
 
 const {
   applySetCookies,
@@ -171,6 +177,8 @@ check('没有 code 的裸对象算成功', apiFailed({ data: [] }), false);
 section('6. 版本号（库里可能还留着旧协议的抓取值）');
 
 const { loomyChannel } = await import('../src/channels/loomy/index.ts');
+const { capabilitiesOf } = await import('../src/core/channel-info.ts');
+check('选择登录方式前不开空白页', capabilitiesOf(loomyChannel).opensWindow, false);
 // 解构会把值拷一份；要读实时值必须走命名空间（`configure()` 之后才注入）。
 const authModule = await import('../src/channels/loomy/auth.ts');
 const fakeConfig = { host: '127.0.0.1', port: 7801, defaultContextWindow: 200000, defaultMaxTokens: 8000, verbose: false, checkinTime: '10:05' };
@@ -182,4 +190,7 @@ loomyChannel.identity.clientVersion = '2.3.1';
 loomyChannel.configure({ log: () => {}, config: fakeConfig });
 check('比兜底新就保留', loomyChannel.identity.clientVersion, '2.3.1');
 
+const { closeDb } = await import('../src/shared/db.ts');
+closeDb();
+fs.rmSync(tempData, { recursive: true, force: true });
 done();

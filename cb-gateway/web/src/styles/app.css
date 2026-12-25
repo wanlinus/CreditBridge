@@ -339,3 +339,76 @@ code {
   color: var(--muted);
   padding: 24px 12px;
 }
+
+.shell { padding-bottom: 24px; }
+html { scroll-padding-top: 78px; }
+button, input, select { accent-color: var(--accent); }
+button, .btn, .item { transition: background-color .14s, border-color .14s; }
+.btn:active:not(:disabled) { transform: translateY(1px); }
+.table th { background: #f8fafc; white-space: nowrap; }
+.table tbody tr:hover { background: var(--hover); }
+.table td { font-variant-numeric: tabular-nums; }
+.card > .title { flex-wrap: wrap; }
+.search:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.auth { min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; padding: 20px; }
+.auth .panel { min-width: 0; width: min(100%, 380px); background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 28px 26px 22px; box-shadow: 0 12px 36px #2638580d, var(--shadow); }
+@media (prefers-reduced-motion: reduce) { button, .btn, .item { transition: none; } }
+
+.table .num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.card > .body:has(table) {
+  overflow-x: auto;
+}
+
+.card, .card > .body { min-width: 0; }
+summary { cursor: pointer; color: var(--accent); }
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin: 0 0 14px;
+}
+.filters button {
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  padding: 7px 13px;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 7px;
+}
+.filters button:hover { background: var(--card2); }
+.filters button[aria-pressed="true"] {
+  background: var(--accent-weak);
+  color: var(--accent);
+  box-shadow: var(--shadow);
+  border-color: var(--line);
+  font-weight: 600;
+}
+.search {
+  width: min(240px, 100%);
+  min-width: 0;
+  background: var(--card);
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  font: inherit;
+  font-size: 13px;
+  padding: 8px 12px;
+  color: var(--fg);
+}
+
+
+@media (max-width: 600px) {
+  #page-actions:has(.search) { width: 100%; }
+  #page-actions .search { flex: 1 1 110px; }
+  .wrap { padding-inline: 14px; }
+  .card > .title, .card > .body:not(.flush) { padding: 12px; }
+  .table td, .table th { padding: 10px; }
+  .btn.sm { min-height: 32px; }
+  .alert > .body { min-width: 0; overflow-wrap: anywhere; }
+}

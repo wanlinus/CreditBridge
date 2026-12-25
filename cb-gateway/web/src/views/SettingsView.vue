@@ -121,17 +121,12 @@ const info = computed(() => {
 
     <div class="grid2">
       <CardPanel title="改密码">
-        <p class="hint">
-          默认账号 <code>admin</code>。改密<b>不会</b>让已发出的 API key 失效——那是两套独立凭据。
-        </p>
+        <p class="hint">修改密码不影响 API 密钥。</p>
         <PasswordForm />
       </CardPanel>
 
       <CardPanel title="每日签到时间">
-        <p class="hint">
-          到点自动签一次。失败按阶梯重试（10 / 30 / 60 分钟），走完放弃——所以这里只需要
-          设一个「大概什么时候开始试」。
-        </p>
+        <p class="hint">失败后分别间隔 10、30、60 分钟重试。</p>
         <form class="tf" @submit.prevent="saveTime">
           <label>
             <span>时间（24 小时制）</span>
@@ -147,15 +142,8 @@ const info = computed(() => {
         <p v-if="timeNote" class="note" :class="timeNote.tone">{{ timeNote.text }}</p>
       </CardPanel>
 
-      <CardPanel title="API key 校验快照">
-        <p class="hint">
-          网关把校验过的 key 缓存在内存里（键是 <code>sha256(key)</code>，不是明文），
-          命中就直接放行——否则每个请求都要算一次 scrypt，单次约 <b>61ms</b>。
-        </p>
-        <p class="hint">
-          这个 TTL 决定「绕过网关直接改库」多久被发现（比如手动 <code>sqlite3</code>
-          删一行）。正常在页面上停用/删除会<b>立即</b>生效，不受它影响。
-        </p>
+      <CardPanel title="密钥验证缓存">
+        <p class="hint">停用或删除密钥立即生效。</p>
         <form class="tf" @submit.prevent="saveTtl">
           <label>
             <span>有效期（天）</span>
@@ -178,10 +166,6 @@ const info = computed(() => {
           <dt>{{ row.label }}</dt>
           <dd><code>{{ row.value }}</code></dd>
         </template>
-        <dt>健康检查</dt>
-        <dd class="muted small">
-          <code>/api/health</code> 要认证，别拿它做容器探针——探针打的是 <code>/login</code>（公开的壳）。
-        </dd>
       </dl>
     </CardPanel>
   </div>
@@ -190,7 +174,7 @@ const info = computed(() => {
 <style scoped>
 .grid2 {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
   gap: 16px;
   align-items: start;
 }
@@ -237,7 +221,8 @@ const info = computed(() => {
 
 .kv {
   display: grid;
-  grid-template-columns: max-content 1fr;
+  grid-template-columns: max-content minmax(0, 1fr);
+  overflow-wrap: anywhere;
   gap: 6px 14px;
   margin: 0;
   font-size: 13px;

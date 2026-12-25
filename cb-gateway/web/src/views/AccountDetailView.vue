@@ -49,8 +49,8 @@ const tab = computed<'overview' | 'usage' | 'models'>(() => {
 const detail = useAsync(() => getAccount(id.value));
 const credits = useAsync(() => getAccountCredits(id.value));
 const usage = useAsync(() => getAccountUsage(id.value));
-const checkin = useAsync(() => getAccountCheckin(id.value));
-const catalog = useAsync(() => getAccountCatalog(id.value));
+const checkin = useAsync(() => getAccountCheckin(id.value), { immediate: false });
+const catalog = useAsync(() => getAccountCatalog(id.value), { immediate: false });
 
 const account = computed(() => detail.data.value?.account);
 const channel = computed(() => detail.data.value?.channel);
@@ -78,12 +78,15 @@ function reload(): void {
   void detail.refresh();
   void credits.refresh();
   void usage.refresh();
-  void checkin.refresh();
-  void catalog.refresh();
+  loadTab();
 }
 
-// 从 wb-1 跳到 wb-2（或前进后退）时，组件会被复用——必须重拉。
-watch(id, reload);
+function loadTab(): void {
+  if (tab.value === 'overview') void checkin.refresh();
+  if (tab.value === 'models') void catalog.refresh();
+}
+
+watch(tab, loadTab, { immediate: true });
 
 const { flash, say } = useFlash();
 
@@ -184,7 +187,8 @@ function hiddenByVisibility(modelId: string): boolean {
 }
 
 const error = computed(
-  () => detail.error.value || credits.error.value || usage.error.value || catalog.error.value,
+  () => detail.error.value || credits.error.value || usage.error.value ||
+    (tab.value === 'models' ? catalog.error.value : tab.value === 'overview' ? checkin.error.value : null),
 );
 </script>
 
@@ -288,14 +292,14 @@ const error = computed(
                 </tr>
               </tbody>
             </table>
-            <p v-else class="muted small">这个通道没有额度包明细，只有一个总数。</p>
+            <p v-else class="muted small">暂无额度包明细</p>
 
             <p v-if="packages.length > visiblePackages.length" class="muted small">
               共 {{ packages.length }} 个额度包<template v-if="exhaustedCount">，其中 {{ exhaustedCount }} 个已用完</template>。
               <button type="button" class="btn sm ghost" @click="showAllPackages = true">展开全部</button>
             </p>
             <p v-else-if="showAllPackages && packages.length > 6" class="muted small">
-              <button type="button" class="btn sm ghost" @click="showAllPackages = false">只看还有剩余的</button>
+              <button type="button" class="btn sm ghost" @click="showAllPackages = false">仅看有余额</button>
             </p>
           </template>
         </CardPanel>
@@ -397,12 +401,12 @@ const error = computed(
     <!-- ---------------------------------------------------------------- 模型 -->
     <template v-else>
       <CardPanel
-        :title="`实际取到的模型（${models.length}）`"
+        :title="`上游模型（${models.length}）`"
         flush
       >
         <template #actions>
           <span class="muted small">
-            {{ catalog.data.value?.label ?? '' }} · 不过可见性（这是上游实际给的）
+            {{ catalog.data.value?.label ?? '' }} · 含隐藏模型
           </span>
         </template>
         <p v-if="catalog.data.value?.error" class="err pad">{{ catalog.data.value.error }}</p>
@@ -428,11 +432,7 @@ const error = computed(
         </table>
       </CardPanel>
     </template>
-    <p class="foot">
-      这一页用来排查：余额对不对、签没签到、上游实际给了哪些模型。
-      <b>换设备号、上游退出、删除账号</b>在 <router-link to="/accounts">账号页</router-link>
-      那一行的「更多」里——不可逆的动作不放在排查页。
-    </p>
+
   </div>
 </template>
 
@@ -501,7 +501,7 @@ const error = computed(
 
 .grid2 {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
   gap: 16px;
   align-items: start;
 }
@@ -522,12 +522,7 @@ const error = computed(
   color: var(--muted);
 }
 
-.foot {
-  margin: 4px 0 0;
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1.9;
-}
+
 
 .big {
   margin: 0 0 8px;

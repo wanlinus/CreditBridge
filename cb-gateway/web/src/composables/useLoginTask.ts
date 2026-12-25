@@ -62,7 +62,8 @@ export function useLoginTask(options: LoginTaskOptions = {}): LoginTaskControlle
   const busy = ref(false);
 
   let timer: ReturnType<typeof setTimeout> | null = null;
-  let inFlight = false;
+  let inFlight: string | null = null;
+  let disposed = false;
   /** 当前轮询的是哪个任务。`reset()` 之后旧请求回来也不能覆盖新任务。 */
   let watching: { channelId: string; taskId: string } | null = null;
 
@@ -94,8 +95,8 @@ export function useLoginTask(options: LoginTaskOptions = {}): LoginTaskControlle
 
   async function poll(channelId: string, taskId: string): Promise<void> {
     // 上一轮还没回来就不要再发：慢请求会让轮询堆积，回来的顺序还可能是乱的。
-    if (inFlight) return;
-    inFlight = true;
+    if (disposed || inFlight === taskId || watching?.taskId !== taskId) return;
+    inFlight = taskId;
     try {
       const next = await getLoginTask(channelId, taskId);
       if (!watching || watching.taskId !== taskId) return;
@@ -118,7 +119,7 @@ export function useLoginTask(options: LoginTaskOptions = {}): LoginTaskControlle
         schedule(channelId, taskId);
       }
     } finally {
-      inFlight = false;
+      if (inFlight === taskId) inFlight = null;
     }
     if (task.value?.state === 'running' && watching?.taskId === taskId) {
       schedule(channelId, taskId);
@@ -132,9 +133,10 @@ export function useLoginTask(options: LoginTaskOptions = {}): LoginTaskControlle
     stop();
     try {
       const { task: created } = await startLogin(channelId);
+      if (disposed) return created;
       watching = { channelId, taskId: created.taskId };
       apply(created);
-      schedule(channelId, created.taskId);
+      if (created.state === 'running') schedule(channelId, created.taskId);
       return created;
     } catch (err) {
       error.value = messageOf(err);
@@ -193,7 +195,10 @@ export function useLoginTask(options: LoginTaskOptions = {}): LoginTaskControlle
     error.value = null;
   }
 
-  onBeforeUnmount(stop);
+  onBeforeUnmount(() => {
+    disposed = true;
+    reset();
+  });
 
   return { task, urls, error, busy, start, resume, answer, cancel, reset };
 }

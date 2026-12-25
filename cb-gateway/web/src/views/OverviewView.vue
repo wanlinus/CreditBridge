@@ -1,26 +1,4 @@
 <script setup lang="ts">
-/**
- * 概览页：**token 记用量，积分只读官方**。
- *
- * ## 结构（自上而下）
- *
- * 1. **五张指标卡**：积分总量 / 已用积分 / 已用 Token / 缓存命中 / 请求健康
- * 2. **近 14 天用量**（ECharts，可切维度与指标）
- * 3. **左右两栏**：左边积分按账号、右边 token 按账号
- * 4. **最近请求**
- *
- * ## 两条口径的基本规则
- *
- * - **积分**只读官方（各通道 `creditsOf()`）。各家的单位和重置规则都不同（前三家是
- *   总额度制，Loomy 是每日重置制），所以卡片上的「积分总量」必须写明含哪几个通道。
- * - **token** 是上游在响应 `usage` 帧里报的数，网关只记账汇总。它是唯一能跨通道
- *   相加的用量口径。
- *
- * ## 不能显示 0 的地方
- *
- * Qoder 的 token（`reportsTokens: false`）、拉不到的余额/已用、Loomy 的总额——
- * 一律显示 `—`。「统计不到」和「确实是 0」是两个不同的结论，用 0 会让人得出错误判断。
- */
 import { computed, ref } from 'vue';
 
 import { useRouter } from 'vue-router';
@@ -77,9 +55,10 @@ const appearance = computed(() => looksOf(channelsState.data.value?.channels));
  * 不按通道分组：两栏都是「一行一个账号」，分组会白白占掉两倍行高，而通道名放在
  * 行内（图标的 `alt` 与 title）已经够读。
  */
+const channelsById = computed(() => new Map(channelCaps.value.map(c => [c.id, c])));
 const rows = computed(() =>
   accounts.value.map((account) => {
-    const channel: ChannelCapability | undefined = channelCaps.value.find((c) => c.id === account.channelId);
+    const channel: ChannelCapability | undefined = channelsById.value.get(account.channelId);
     return {
       account,
       channelLabel: channel?.label ?? account.channelId,
@@ -120,7 +99,7 @@ const creditTotal = computed(() =>
 const cacheHit = computed(() => fmtRatio(today.value?.cacheHit?.rate));
 
 /**
- * 「已用积分（今日）」该显示什么。
+ * 「今日积分消耗」该显示什么。
  *
  * Trae 和 WorkBuddy **只报 token、不报单次积分**，所以它们的 `credit` 在账本里恒为 NULL，
  * 汇总出来必然是 0。显示 0 会被读成「用了但没花钱」——事实是「这个通道不提供这个数」。
@@ -306,13 +285,15 @@ function refresh(): void {
       <template v-if="a.statusMessage">：{{ a.statusMessage }}</template>
     </div>
 
-    <!-- ============================ 五张指标卡 ============================ -->
-    <div class="metrics">
+    <div v-if="accountsState.data.value && !accounts.length" class="alert">
+      <router-link to="/accounts">添加第一个账号 →</router-link>
+    </div>
+    <div class="metrics" :aria-busy="loading">
       <MetricCard label="积分总量" :value="fmtNum(creditTotal)">
-        <template #note>所有账号剩余积分合计</template>
+        <template #note>{{ accounts.length }} 个账号 · 剩余</template>
       </MetricCard>
 
-      <MetricCard label="已用积分（今日）" :value="todayCredits">
+      <MetricCard label="今日积分消耗" :value="todayCredits">
         <template #note>
           <span v-if="todayCreditsNote">{{ todayCreditsNote }}</span>
           <template v-else>
@@ -322,7 +303,7 @@ function refresh(): void {
         </template>
       </MetricCard>
 
-      <MetricCard label="已用 Token（今日）" :value="fmtTokens(today?.tokens)">
+      <MetricCard label="今日 Token" :value="fmtTokens(today?.tokens)">
         <template #note>
           {{ windowLabel }} {{ fmtTokens(summary?.totals?.tokens) }}
           <template v-if="tokenSum.missing.length">· 不含 {{ tokenSum.missing.join('、') }}</template>
@@ -333,7 +314,7 @@ function refresh(): void {
         折合费用单开一张卡：塞在 token 卡里会把那张卡撑得比其他卡高，一排看过去不齐
         （实测过：五张卡里有三张被拉高，视觉上是断的）。
       -->
-      <MetricCard label="折合DS费用（今日）" :value="fmtCny(cost?.cny)">
+      <MetricCard label="今日估算费用" :value="fmtCny(cost?.cny)">
         <template #note>
           <template v-if="cost">
             高峰 {{ fmtCny(cost.peakCny) }} · 空闲 {{ fmtCny(cost.offPeakCny) }}
@@ -342,14 +323,14 @@ function refresh(): void {
         </template>
       </MetricCard>
 
-      <MetricCard label="缓存命中（今日）" :value="cacheHit">
+      <MetricCard label="今日缓存命中" :value="cacheHit">
         <template #note>
           <template v-if="cacheHitExcluded">{{ cacheHitExcluded }} · </template>
           省下 {{ fmtTokens(today?.cacheHit?.effectiveCachedTokens) }}
         </template>
       </MetricCard>
 
-      <MetricCard label="请求健康（今日）" :value="health.rate">
+      <MetricCard label="今日成功率" :value="health.rate">
         <template #note>
           有效 {{ fmtNum(health.effective, 0) }} 次
           <template v-if="health.interrupted">· 中断 {{ fmtNum(health.interrupted, 0) }}</template>
@@ -359,12 +340,12 @@ function refresh(): void {
     </div>
 
     <!-- ============================ 近 14 天 ============================ -->
-    <CardPanel title="近 14 天用量">
-      <template #actions>
+    <Teleport defer to="#page-actions">
         <button type="button" class="btn ghost sm" :disabled="loading" @click="refresh">
           {{ loading ? '读取中…' : '刷新' }}
         </button>
-      </template>
+    </Teleport>
+    <CardPanel title="近 14 天用量">
       <TrendChart
         v-model:dim="trendDim"
         :daily="daily"
@@ -411,7 +392,7 @@ function refresh(): void {
           </tbody>
         </table>
         <p class="foot">
-          各通道单位与重置规则不同，<b>不可相加</b>。
+          各通道额度重置周期不同，已用量分别统计。
         </p>
       </CardPanel>
 
@@ -460,10 +441,7 @@ function refresh(): void {
             </tr>
           </tfoot>
         </table>
-        <p class="foot">
-          token 是上游在响应 <code>usage</code> 帧里报的数，网关只记账汇总、不自己数。
-          它可以跨通道相加。
-        </p>
+
       </CardPanel>
     </div>
 
@@ -502,36 +480,26 @@ function refresh(): void {
           </tr>
         </tbody>
       </table>
-      <p class="foot">
-        成功率<b>排除 499</b>（客户端主动断开，不是故障）；缓存命中率 = 命中的输入量 ÷ 输入总量，
-        缓存是输入的子集、不是增量。
-      </p>
     </CardPanel>
-
-    <p class="foot">
-      <b>折合费用</b>是按 DeepSeek 官方价目（元/百万 token）折算的<b>参照值，不是账单</b>——
-      这些 token 花在 WorkBuddy / Trae / Qoder / Loomy 上，不走 DeepSeek 的 API。
-      按每条记录自己的时间分峰谷计价：北京时间工作日 <code>9:00-12:00</code>、
-      <code>14:00-18:00</code> 为高峰，其余（含周末）为空闲，空闲价是高峰的一半。
-      法定节假日未单独处理。
-      <template v-if="(cost?.assumedCachedTokens ?? 0) > 0">
-        <br />
-        其中 <b>{{ fmtTokens(cost?.assumedCachedTokens) }}</b> 缓存命中是<b>推算</b>的：有通道不报缓存明细
-        （实测它自己的客户端也只拿到 0），按<b>其他通道同期的实测平均命中率
-        {{ fmtRatio(today?.cacheHit?.estimated?.rate) }}</b> 折算。<b>除这部分以外都是上游实测值。</b>
-      </template>
-    </p>
+    <details class="foot">
+      <summary>统计与计价说明</summary>
+      <p>成功率排除客户端中断。Token 取自上游，缓存计入输入量。</p>
+      <p>费用按 DeepSeek 分时价格估算，仅供参考。北京时间工作日 9–12 点、14–18 点为高峰。</p>
+      <p v-if="cost?.assumedCachedTokens">推算缓存 {{ fmtTokens(cost.assumedCachedTokens) }}，采用命中率 {{ fmtRatio(today?.cacheHit?.estimated?.rate) }}。</p>
+    </details>
   </div>
 </template>
 
 <style scoped>
-/* 六张指标卡。1280px 下挤 6 张会太小，`minmax(150px)` 让它在窄屏自动折成两行。 */
 .metrics {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 12px;
   margin-bottom: 16px;
 }
+
+@media (max-width: 1060px) { .metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 620px) { .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; } }
 
 /* 「全价 X」：提示这部分输入没有命中缓存。用警示色而不是错误色——它是成本提示，不是故障。 */
 .uncached {
@@ -543,7 +511,7 @@ function refresh(): void {
 /* 左右两栏。两栏各要 ~400px 才够读，窄屏就落成上下两张。 */
 .pair {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(400px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(400px, 100%), 1fr));
   gap: 16px;
   align-items: start;
 }

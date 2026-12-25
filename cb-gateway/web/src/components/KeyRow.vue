@@ -63,7 +63,7 @@ async function toggleEnabled(): Promise<void> {
   try {
     await updateKey(props.item.id, { enabled: !props.item.enabled });
     emit('changed');
-    say(props.item.enabled ? '已停用：用它发的请求现在会 401' : '已启用：客户端可以继续用这把');
+    say(props.item.enabled ? '密钥已停用' : '密钥已启用');
   } catch (error) {
     say(errorText(error), 'bad');
   } finally {
@@ -122,8 +122,7 @@ async function remove(): Promise<void> {
 
     <div v-if="confirming" class="confirm">
       <span>
-        删除 <code>{{ item.prefix }}…</code>？用它发请求的客户端（DSH、脚本）会<b>立刻 401</b>，
-        而且这把的明文再也找不回来。
+        删除 <code>{{ item.prefix }}…</code>？使用此密钥的客户端将立即失去访问权限。
       </span>
       <button type="button" class="btn sm" :disabled="busy" @click="confirming = false">取消</button>
       <button type="button" class="btn sm danger" :disabled="busy" @click="remove">确认删除</button>
@@ -135,8 +134,8 @@ async function remove(): Promise<void> {
 
 <style scoped>
 .row {
-  padding: 8px 12px;
-  border-radius: 8px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--line);
 }
 
 .row:hover {
@@ -160,6 +159,8 @@ async function remove(): Promise<void> {
 }
 
 .name {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   background: none;
   border: none;
   padding: 2px 4px;

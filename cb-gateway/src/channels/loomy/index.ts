@@ -41,11 +41,8 @@ export const loomyChannel = defineChannel({
   idPrefix: 'lo',
   label: 'Loomy',
 
-  /**
-   * `url`：授权页要借点击手势先开好窗（否则被弹窗拦截）。选「粘贴 cookie」分支时
-   * 那个空窗没人用，前端在任务收尾时会自己关掉。
-   */
-  loginMode: 'url',
+  // 先选登录方式，只有浏览器授权分支才需要打开链接。
+  loginMode: 'form',
 
   // 官方 2.0.2 报的是 `X-Loomy-Client: loomy-desktop/<version>`；这个值由 `fetchIdentity()` 每天跟新。
   identity: {

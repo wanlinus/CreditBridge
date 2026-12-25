@@ -8,7 +8,7 @@ import type { AppEnv } from '../app.ts';
 import { log } from '../logger.ts';
 import { config } from '../config.ts';
 import { channels, channelByPrefix, channelById } from '../channels/index.ts';
-import { accountsOf, getAccount } from '../core/accounts.ts';
+import { accountsByChannel, getAccount } from '../core/accounts.ts';
 import { capabilitiesOf, primaryAccountOf } from '../core/channel-info.ts';
 import { versionSourceOf } from '../core/channel-versions.ts';
 import { lastFetchedAt } from '../store/versions.ts';
@@ -46,24 +46,10 @@ adminRoutes.route('/', eventsRoutes);
 // 健康快照。**在 `/api/` 下、要认证**，不是无认证探针（容器 healthcheck 探的是 `/login`）。
 // **只报本地状态、不发网络请求**：它被反复轮询，每次打上游等于把限流额度花在读健康上；验活用 `POST /api/accounts/<id>/verify`。
 adminRoutes.get('/api/health', (c) => {
-  const accounts = channels.flatMap((channel) =>
-    accountsOf(channel.id).map((account) => ({
-      id: account.id,
-      channelId: channel.id,
-      channelLabel: channel.label,
-      idPrefix: channel.idPrefix,
-      label: account.label,
-      status: account.status,
-      statusMessage: account.statusMessage,
-      uid: account.profile?.uid ?? null,
-      username: account.profile?.username ?? null,
-      hasCredential: Boolean(account.credential),
-      createdAt: account.createdAt,
-    })),
-  );
-
+  const groups = accountsByChannel();
   const info: Record<string, any> = {};
-  for (const channel of channels) {
+  const accounts = channels.flatMap((channel) => {
+    const members = groups.get(channel.id) ?? [];
     // `identity` 一起回，是为了排查「上游说客户端太旧」——版本号按通道声明，不看这里只能进容器翻源码。
     // `listed` 是模型列表总闸：同步模型清单的人必须能区分「这个通道关掉了」（要写空 `models:` 段）
     // 和「这个账号没登录、翻出 0 个模型」（必须跳过）。
@@ -81,9 +67,23 @@ adminRoutes.get('/api/health', (c) => {
       // 能力位和 `GET /api/accounts` 的 `channels[]` **同源**（`core/channel-info.ts`）：
       // 两处各抄一遍 `typeof` 的话，加第五个能力位时漏一处就是「那个按钮永远不显示」。
       ...capabilitiesOf(channel),
-      accounts: accounts.filter((account) => account.channelId === channel.id).map((account) => account.id),
+      accounts: members.map((account) => account.id),
     };
-  }
+
+    return members.map((account) => ({
+      id: account.id,
+      channelId: channel.id,
+      channelLabel: channel.label,
+      idPrefix: channel.idPrefix,
+      label: account.label,
+      status: account.status,
+      statusMessage: account.statusMessage,
+      uid: account.profile?.uid ?? null,
+      username: account.profile?.username ?? null,
+      hasCredential: Boolean(account.credential),
+      createdAt: account.createdAt,
+    }));
+  });
 
   return c.json({
     ok: true,
@@ -162,11 +162,11 @@ adminRoutes.get('/api/models/catalog', async (c) => {
   }
 
   const settings = allSettings();
-  const groups = [];
-  for (const channel of channels) {
+  const accounts = accountsByChannel();
+  const groups = await Promise.all(channels.map(async (channel) => {
     // 「优先 ready，没有就第一个，一个都没有就 null」——和 `POST /api/models/settings` 的档位校验共用
     // `primaryAccountOf`。两处各写一遍的表现是「目录页能列出模型、设置页存不进去」这种只有一半坏掉的状态。
-    const source = primaryAccountOf(channel.id);
+    const source = primaryAccountOf(channel.id, accounts);
     let models: any[] = [];
     let error: string | null = null;
     if (source) {
@@ -190,7 +190,7 @@ adminRoutes.get('/api/models/catalog', async (c) => {
     }
     const lengthsOf = (modelId: string) => lengths[modelId] ?? null;
 
-    groups.push({
+    return {
       channelId: channel.id,
       idPrefix: channel.idPrefix,
       label: channel.label,
@@ -226,8 +226,8 @@ adminRoutes.get('/api/models/catalog', async (c) => {
       visible: visibleFor(channel.idPrefix),
       listed: isListed(channel.idPrefix),
       multiAccount: channel.multiAccount !== false,
-    });
-  }
+    };
+  }));
   return c.json({ channels: groups });
 });
 
@@ -374,8 +374,9 @@ adminRoutes.get('/api/usage/hourly', (c) => {
 /** 签到日志 + 账号显示名。日志里只有账号 id（`wb-1`），显示名是「通道 / 账号标签」——服务端知识，前端自己拼等于抄一遍。 */
 adminRoutes.get('/api/checkin/log', (c) => {
   const accountNames: Record<string, string> = {};
+  const groups = accountsByChannel();
   for (const channel of channels) {
-    for (const account of accountsOf(channel.id)) {
+    for (const account of groups.get(channel.id) ?? []) {
       accountNames[account.id] = `${channel.label} / ${account.label}`;
     }
   }

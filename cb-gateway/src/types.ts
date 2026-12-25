@@ -193,8 +193,7 @@ export interface ChannelContext {
  *
  * - `url`：授权页式（WorkBuddy / Trae / Qoder）。网关会把授权地址交出来，
  *   浏览器得**在点击的同一轮事件里**先开好窗，否则弹窗拦截会静默失败。
- * - `form`：表单式（Loomy 短信 / 豆包短信或 cookie）。不产生授权地址，
- *   **不该开窗**——开了就是一个永远停在 `about:blank` 的空白标签页。
+ * - 表单式（form）：先在页内交互，后续可能再提供授权地址。
  *
  * 默认 `url`：只有明确声明 `form` 的通道才不开窗，这样老通道行为不变。
  */
@@ -299,7 +298,6 @@ export interface Channel {
 
   /**
    * 登录形态，默认 `url`。设成 `form` 时前端**不会**在点击「添加」时开空白窗——
-   * 表单式登录（短信验证码 / 粘贴 cookie）不产生授权地址，开了就是空白标签页。
    */
   loginMode?: LoginMode;
 

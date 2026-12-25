@@ -61,6 +61,7 @@ function isChecked(group: ChannelCatalog, modelId: string): boolean {
  * `visible: []` 那种"全不选"会把服务端的限制也清掉——那是两件完全不同的事。
  */
 const onlyChecked = ref(false);
+const query = ref('');
 
 /** 勾选一个模型：立刻改本地、再存「当前勾上的那一批」。 */
 async function toggleModel(group: ChannelCatalog, modelId: string): Promise<void> {
@@ -178,8 +179,11 @@ function onEffortChange(group: ChannelCatalog, model: ChannelCatalog['models'][n
 const shownModels = computed(() => {
   const group = activeGroup.value;
   if (!group) return [];
-  if (!onlyChecked.value) return group.models;
-  return group.models.filter((model) => isChecked(group, model.id));
+  const term = query.value.trim().toLowerCase();
+  return group.models.filter(model =>
+    (!onlyChecked.value || isChecked(group, model.id)) &&
+    (!term || [model.id, model.name].some(value => value?.toLowerCase().includes(term))),
+  );
 });
 
 const error = computed(() => state.error.value || channelsState.error.value);
@@ -230,26 +234,20 @@ watch(
     <p v-if="error" class="alert bad">{{ error }}</p>
     <p v-if="flash" class="flash" :class="flash.tone">{{ flash.text }}</p>
 
-    <p class="intro">
-      关掉的模型不会出现在 <code>/v1/models</code> 里，DSH 下一次同步（15 秒）就看不到了。
-      改动点一下立即保存——这一页没有「保存」按钮。
-    </p>
+    <Teleport defer to="#page-actions">
+      <input v-model="query" class="search" type="search" placeholder="搜索模型名称或 ID" aria-label="搜索当前通道模型" />
+    </Teleport>
 
-    <!--
-      标签页：一个通道一页。平铺四张卡是 60 行、两千多像素，而实际操作总是
-      「先定通道再找模型」，所以这里把通道做成页签，同一时刻只看一家。
-    -->
-    <div class="tabs" role="tablist" aria-label="通道">
+    <div class="filters" role="group" aria-label="通道">
       <button
         v-for="tab in tabs"
         :key="tab.idPrefix"
         type="button"
-        role="tab"
         class="tab"
         :class="{ on: tab.idPrefix === activeGroup?.idPrefix, off: !tab.listed }"
-        :aria-selected="tab.idPrefix === activeGroup?.idPrefix"
+        :aria-pressed="tab.idPrefix === activeGroup?.idPrefix"
         :title="tab.listed ? undefined : '这个通道的模型已从 /v1/models 移除'"
-        @click="activeTab = tab.idPrefix"
+        @click="activeTab = tab.idPrefix; query = ''"
       >
         <ChannelIcon
           :icon="looks(tab.channelId, tab.label).icon"
@@ -273,7 +271,7 @@ watch(
         <span class="gname">{{ activeGroup.label }}</span>
         <code>{{ activeGroup.idPrefix }}</code>
         <span class="muted small">
-          {{ activeGroup.source ? `目录取自 ${activeGroup.source}` : '这个通道还没加号' }}
+          {{ activeGroup.source ? `目录取自 ${activeGroup.source}` : '暂无账号' }}
         </span>
         <span class="grow" />
         <span class="state" :class="{ off: !activeGroup.listed }">{{ summary(activeGroup) }}</span>
@@ -300,7 +298,7 @@ watch(
       <div class="body">
         <p v-if="activeGroup.error" class="bad">{{ activeGroup.error }}</p>
 
-        <template v-else-if="activeGroup.models.length">
+        <template v-else-if="shownModels.length">
           <table class="table">
             <thead>
               <tr>
@@ -367,55 +365,19 @@ watch(
           </table>
         </template>
 
-        <p v-else-if="onlyChecked" class="muted small">这个通道还没有勾选的模型（关掉「只看已选」看全部）。</p>
-        <p v-else class="muted small">这个通道还没有可用的模型目录。</p>
+        <p v-else-if="query.trim()" class="muted small">未找到匹配模型 <button class="btn sm" @click="query = ''">清除搜索</button></p>
+        <p v-else-if="onlyChecked" class="muted small">暂无已选模型，关闭「只看已选」查看全部。</p>
+        <p v-else class="muted small">暂无可用模型</p>
       </div>
     </section>
+    <p class="intro">自动保存，DSH 每 15 秒同步可见模型。</p>
 
     <p v-if="groups.length === 0 && !state.loading.value" class="muted small">还没有通道。</p>
   </div>
 </template>
 
 <style scoped>
-/* 标签栏：一个通道一个页签。选中项白底浮起，和 TrendChart 的分段控件同一套观感。 */
-.tabs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin: 0 0 12px;
-  padding-bottom: 2px;
-  border-bottom: 1px solid var(--line);
-}
-
-.tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 7px 12px;
-  border: 1px solid transparent;
-  border-bottom: none;
-  border-radius: 8px 8px 0 0;
-  background: transparent;
-  color: var(--muted);
-  font: inherit;
-  font-size: 13px;
-  cursor: pointer;
-}
-
-.tab:hover {
-  color: var(--fg);
-  background: var(--hover);
-}
-
-.tab.on {
-  background: var(--card);
-  border-color: var(--line);
-  color: var(--fg);
-  font-weight: 600;
-  /* 盖住标签栏下边框，做出「这一页和下面那张卡连在一起」的效果。 */
-  margin-bottom: -3px;
-  padding-bottom: 10px;
-}
+.filters .tab { display: inline-flex; align-items: center; gap: 8px; }
 
 /* 整家被从列表里移掉时压暗，切页之前就能看出来。 */
 .tab.off {

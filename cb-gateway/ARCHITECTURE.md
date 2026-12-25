@@ -198,8 +198,8 @@ body 只有一个 `scene: 'pc_incentive_task_mvp_v3'`。**唯一门槛是 query 
 
 | 位置 | 职责 |
 |---|---|
-| `web/src/router/index.ts` | 路由表（history 模式）。`meta.section` 驱动导航高亮，`meta.title` / `meta.subtitle` 驱动标题区。 |
-| `web/src/layouts/ShellLayout.vue` | 外壳：导航（计数来自 `/api/accounts` 与 `/api/keys`）、面包屑、标题、退出。 |
+| `web/src/router/index.ts` | 路由表（history 模式）。`meta.section` 驱动导航高亮，`meta.title` 驱动标题区。 |
+| `web/src/layouts/ShellLayout.vue` | 外壳：导航、面包屑、标题、退出。 |
 | `web/src/views/` | 页面。已实现：`OverviewView`、`DayUsageView`（单日 24 小时，点趋势图的柱子进来）、`AccountsView`、`AccountDetailView`、`ModelsView`、`CheckinView`、`KeysView`、`SettingsView`、`LoginView`、`PasswordView`、`NotFoundView`。 |
 | `web/src/api/` | 每个资源一个模块（`accounts` / `keys` / `usage` / `channels` / `config`）。路径和请求体只写在这里。 |
 | `web/src/components/` | 复用件：`StatusBadge`（四档状态色的唯一映射）、`ChannelIcon`、`CardPanel`、`MetricCard`、`TrendChart`（ECharts，按通道/模型/账号切维度）、`AccountRow`、`AddAccountPanel`、`LoginTaskPanel`。 |

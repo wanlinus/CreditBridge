@@ -97,7 +97,8 @@ section('10. 窄查询与宽查询同口径');
 // 2026-11-22 加的窄查询（usageAccountTokens / usageAccountToday）替掉两处 usageSummary，口径分叉时两边都不报错。
 {
   const wide = S.usageAccountGroups({});
-  const narrow = S.usageAccountTokens({}, 0);
+  const { tokensTotal: narrow, tokensToday } = S.usageAccountTokens({}, 0, startOfToday.getTime());
+  check('单次分组的今日用量与独立查询一致', Object.entries(tokensToday).sort(), S.usageAccountGroups({}, startOfToday.getTime()).map(g => [g.key, g.tokens]).sort());
   check('usageAccountTokens 与 usageAccountGroups 逐账号一致', wide.map((g) => `${g.key}:${g.tokens}`).sort(), Object.entries(narrow).map(([k, v]) => `${k}:${v}`).sort());
   check('两边都归 (未标注)', narrow['(未标注)'], wide.find((g) => g.key === '(未标注)').tokens);
   const since = startOfToday.getTime();

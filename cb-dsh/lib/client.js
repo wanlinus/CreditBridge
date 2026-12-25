@@ -660,9 +660,7 @@ window.__ModuleLoader__.load({
           announceConfigChanged();
           if (doc.sync) setSyncState(doc.sync);
 
-          const providerAction = doc.provider && doc.provider.action === "created" ? "新建了 provider" : "更新了 provider";
-          const ref = doc.credentialRef ? "，key 已存进 DSH 凭据库（" + doc.credentialRef + "）" : "";
-          const saved = providerAction + ref + "。";
+          const saved = "连接已保存。";
 
           // 模型同步失败不等于保存失败：地址和 key 都已经落盘、profile 也改好了，
           // 只是拉模型那一步没通。分开说，别让人以为白填了。
@@ -671,9 +669,9 @@ window.__ModuleLoader__.load({
               kind: "warn",
               text:
                 saved +
-                "但拉模型失败：" +
+                "模型同步失败：" +
                 String(doc.sync.error || "未知原因").slice(0, 160) +
-                "。地址和 key 已经存好，常见原因是这把 key 无效或网关没起来；修好后点一次「保存」重试。",
+                "。请检查网关和密钥后重试。",
             });
             return;
           }
@@ -685,7 +683,7 @@ window.__ModuleLoader__.load({
             text:
               saved +
               (wrote ? "已写入 " + count + " 个模型。" : "模型清单没有变化。") +
-              "**重启 DSH 后生效**（模型清单是启动时读的）。",
+              "请重启 DSH 使配置生效。",
           });
         } catch (error) {
           const message = String(error && error.message ? error.message : error);
@@ -707,7 +705,7 @@ window.__ModuleLoader__.load({
       const fieldStyle = {
         flex: 1,
         minWidth: 0,
-        padding: "6px 10px",
+        padding: "9px 12px",
         font: "inherit",
         fontSize: "13px",
         lineHeight: "18px",
@@ -742,25 +740,17 @@ window.__ModuleLoader__.load({
           style: {
             height: "100%",
             overflow: "auto",
-            padding: "calc(var(--dsh-frame-top-clearance, 0px) + 28px) 32px 40px",
+            padding: "calc(var(--dsh-frame-top-clearance, 0px) + 24px) clamp(12px, 5%, 32px) 32px",
           },
         },
         React.createElement(
           "div",
-          { style: { maxWidth: "640px" } },
+          { style: { maxWidth: "540px", margin: "0 auto" } },
           React.createElement(
             "h1",
-            { style: { fontSize: "20px", lineHeight: "28px", margin: "0 0 4px", fontWeight: 600 } },
+            { style: { fontSize: "20px", lineHeight: "28px", margin: "0 0 16px", fontWeight: 600 } },
             PANEL_TITLE,
           ),
-          React.createElement(
-            "p",
-            { style: { margin: "0 0 20px", color: "var(--dsh-text-secondary, #666)", fontSize: "13px", lineHeight: "20px" } },
-            "填网关地址和 API key，保存后自动写进 DSH 配置。",
-          ),
-
-          // 没配好时给一条明确的横幅：这时候徽标显示「未配置」、模型列表是空的，
-          // 不解释一句的话用户会以为插件坏了。
           configured === false
             ? React.createElement(
                 "p",
@@ -776,21 +766,21 @@ window.__ModuleLoader__.load({
                     lineHeight: "20px",
                   },
                 },
-                "还没配置网关。填好下面两项并点「保存」，模型列表和积分徽标才会生效。",
+                "保存连接后自动同步模型和积分。",
               )
             : null,
 
           React.createElement(
             "div",
             { style: cardStyle },
-            React.createElement("div", { style: { fontSize: "14px", lineHeight: "22px", marginBottom: "12px" } }, "连接"),
 
             React.createElement(
               "div",
-              { style: { display: "flex", alignItems: "center", gap: "8px" } },
-              React.createElement("span", { style: { width: "64px", flexShrink: 0, color: "var(--dsh-text-secondary, #666)", fontSize: "13px" } }, "网关地址"),
+              { style: { display: "grid", gap: "6px" } },
+              React.createElement("span", { style: { color: "var(--dsh-text-secondary, #666)", fontSize: "13px" } }, "网关地址"),
               React.createElement("input", {
                 type: "text",
+                "aria-label": "网关地址",
                 value: gatewayDraft,
                 spellCheck: false,
                 placeholder: "http://主机:端口",
@@ -804,21 +794,25 @@ window.__ModuleLoader__.load({
 
             React.createElement(
               "div",
-              { style: { display: "flex", alignItems: "center", gap: "8px", marginTop: "8px" } },
-              React.createElement("span", { style: { width: "64px", flexShrink: 0, color: "var(--dsh-text-secondary, #666)", fontSize: "13px" } }, "API key"),
+              { style: { display: "grid", gap: "6px", marginTop: "16px" } },
+              React.createElement("span", { style: { color: "var(--dsh-text-secondary, #666)", fontSize: "13px" } }, "API key"),
               React.createElement("input", {
                 type: "password",
                 value: tokenDraft,
                 spellCheck: false,
-                placeholder: "sk-…（在网关 /keys 页创建）",
+                "aria-label": "API key",
+                placeholder: "sk-…",
                 onChange: (event) => setTokenDraft(event && event.target ? event.target.value : ""),
                 onKeyDown: (event) => {
                   if (event && event.key === "Enter") save();
                 },
                 style: fieldStyle,
               }),
-              React.createElement("button", { type: "button", onClick: save, disabled: busy, style: buttonStyle }, busy ? "保存中…" : "保存"),
             ),
+            React.createElement("button", {
+              type: "button", onClick: save, disabled: busy,
+              style: { ...buttonStyle, width: "100%", marginTop: "16px", padding: "9px 16px" },
+            }, busy ? "保存中…" : "保存并同步"),
 
             note
               ? React.createElement(
@@ -838,12 +832,6 @@ window.__ModuleLoader__.load({
           React.createElement(
             "div",
             { style: cardStyle },
-            React.createElement("div", { style: { fontSize: "14px", lineHeight: "22px", marginBottom: "8px" } }, "其余都在网关里"),
-            React.createElement(
-              "p",
-              { style: { margin: "0 0 10px", fontSize: "13px", lineHeight: "20px", color: "var(--dsh-text-secondary, #666)" } },
-              "账号登录、余额、模型可见性、API key 管理都在网关网页，这里只负责把 DSH 接上。",
-            ),
             React.createElement(
               "a",
               {
@@ -852,7 +840,7 @@ window.__ModuleLoader__.load({
                 rel: "noreferrer",
                 style: { fontSize: "13px", color: "var(--dsh-color-accent, #3a6df0)", textDecoration: "none" },
               },
-              "打开网关 → " + GATEWAY.replace(/^https?:\/\//i, ""),
+              "打开网关管理台 ↗",
             ),
           ),
         ),

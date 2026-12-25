@@ -17,7 +17,7 @@ import { useFlash } from '@/composables/useFlash';
 import { fmtNum, fmtTime } from '@/utils/format';
 import CardPanel from '@/components/CardPanel.vue';
 import CheckinBadge from '@/components/CheckinBadge.vue';
-import ToneBadge from '@/components/ToneBadge.vue';
+
 import { errorText } from '@/utils/error';
 
 const state = useAsync(getCheckinLog);
@@ -28,7 +28,15 @@ const { flash, say } = useFlash({ duration: 6000 });
 const entries = computed<CheckinLogEntry[]>(() => state.data.value?.entries ?? []);
 const names = computed(() => state.data.value?.accountNames ?? {});
 
-const failedCount = computed(() => entries.value.filter((entry) => entry.status === 'error').length);
+const onlyErrors = ref(false);
+const failures = computed(() => entries.value.filter(entry => entry.status === 'error'));
+const query = ref('');
+const visible = computed(() => {
+  const list = onlyErrors.value ? failures.value : entries.value;
+  const term = query.value.trim().toLowerCase();
+  return term ? list.filter(entry => [entry.account, accountName(entry.account), entry.message]
+    .some(value => value?.toLowerCase().includes(term))) : list;
+});
 
 /** 一键签到：不重试、不跳过已签的——手动点就要看到每个号此刻的真实结果。 */
 async function runAll(): Promise<void> {
@@ -60,28 +68,25 @@ function accountName(id: string): string {
   <div>
     <p v-if="state.error.value" class="alert bad">{{ state.error.value }}</p>
 
-    <div class="toolbar">
-      <button type="button" class="btn primary" :disabled="busy" @click="runAll">
-        {{ busy ? '签到中…' : '一键签到' }}
-      </button>
-      <span class="muted small">
-        每天自动签一次；失败会按阶梯重试（10 / 30 / 60 分钟）。这里点一次是「现在立刻试一遍」，
-        不跳过今天已签的。
-      </span>
-      <span class="grow" />
-      <button type="button" class="btn ghost sm" :disabled="state.loading.value" @click="state.refresh()">
+    <Teleport defer to="#page-actions">
+      <input v-model="query" class="search" type="search" placeholder="搜索账号或签到消息" aria-label="搜索签到记录" />
+      <button type="button" class="btn" :disabled="state.loading.value" @click="state.refresh()">
         {{ state.loading.value ? '读取中…' : '刷新' }}
       </button>
-    </div>
+      <button type="button" class="btn primary" :disabled="busy" title="包含今日已签账号" @click="runAll">
+        {{ busy ? '签到中…' : '一键签到' }}
+      </button>
+    </Teleport>
 
     <p v-if="flash" class="flash" :class="flash.tone">{{ flash.text }}</p>
 
-    <CardPanel :title="`签到日志（${entries.length} 条）`" flush>
-      <template #actions>
-        <span class="muted small">新的在前</span>
-        <ToneBadge v-if="failedCount" tone="bad" :label="`${failedCount} 条失败`" />
-      </template>
-
+    <div class="filters" role="group" aria-label="筛选签到结果">
+      <button :aria-pressed="!onlyErrors" @click="onlyErrors = false">全部 {{ entries.length }}</button>
+      <button :aria-pressed="onlyErrors" @click="onlyErrors = true">失败 {{ failures.length }}</button>
+      <span class="grow" />
+      <router-link class="small" to="/settings">设置签到时间</router-link>
+    </div>
+    <CardPanel flush>
       <table class="table">
         <thead>
           <tr>
@@ -95,7 +100,7 @@ function accountName(id: string): string {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="(entry, i) in entries" :key="i" :class="{ badrow: entry.status === 'error' }">
+          <tr v-for="(entry, i) in visible" :key="i" :class="{ badrow: entry.status === 'error' }">
             <td class="mono">{{ fmtTime(entry.ts) }}</td>
             <td>{{ accountName(entry.account) }}</td>
             <td><CheckinBadge :status="entry.status" :title="entry.message" /></td>
@@ -104,8 +109,8 @@ function accountName(id: string): string {
             <td class="muted small">{{ entry.source === 'auto' ? '自动' : '手动' }}</td>
             <td class="msg" :title="entry.message || ''">{{ entry.message || '' }}</td>
           </tr>
-          <tr v-if="entries.length === 0 && !state.loading.value">
-            <td colspan="7" class="empty">还没有签到记录。到点会自动跑一次。</td>
+          <tr v-if="visible.length === 0 && !state.loading.value">
+            <td colspan="7" class="empty">{{ query.trim() ? '未找到匹配记录' : onlyErrors ? '暂无失败记录' : '暂无签到记录' }}</td>
           </tr>
         </tbody>
       </table>
@@ -114,13 +119,7 @@ function accountName(id: string): string {
 </template>
 
 <style scoped>
-.toolbar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-bottom: 12px;
-}
+
 
 .flash {
   margin: 0 0 12px;

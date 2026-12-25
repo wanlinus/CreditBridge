@@ -60,10 +60,9 @@ const routes: RouteRecordRaw[] = [
         component: OverviewView,
         meta: {
           section: 'overview',
-          title: '概览',
+          title: '用量概览',
           // 副标题放 meta 而不是视图里：它渲染在外壳的标题区（`.head .sub`），
           // 视图本身在 `<router-view />` 里，够不到那个插槽。
-          subtitle: '余额、消耗和账号状态。要改东西去左侧的「账号」或「密钥」。',
         },
       },
       {
@@ -73,7 +72,6 @@ const routes: RouteRecordRaw[] = [
         meta: {
           section: 'overview',
           title: '单日用量',
-          subtitle: '某一天按 24 小时拆开：Token 和折合费用可以切，峰时段是实色。',
         },
       },
       {
@@ -82,8 +80,7 @@ const routes: RouteRecordRaw[] = [
         component: AccountsView,
         meta: {
           section: 'accounts',
-          title: '账号',
-          subtitle: '一个通道可以挂多个上游号，每个号一套模型 id，花的是它自己的额度。',
+          title: '账号管理',
         },
       },
       // 三条路由共用 `AccountDetailView`，tab 由路径决定（见那个文件头部的说明）。
@@ -94,20 +91,19 @@ const routes: RouteRecordRaw[] = [
         meta: {
           section: 'accounts',
           title: '账号详情',
-          subtitle: '排查一个号：余额、签到、这个号实际能用到哪些模型。',
         },
       },
       {
         path: 'accounts/:id/usage',
         name: 'account-usage',
         component: AccountDetailView,
-        meta: { section: 'accounts', title: '账号用量', subtitle: '这个号最近的消耗，按模型拆。' },
+        meta: { section: 'accounts', title: '账号用量' },
       },
       {
         path: 'accounts/:id/models',
         name: 'account-models',
         component: AccountDetailView,
-        meta: { section: 'accounts', title: '账号模型', subtitle: '上游实际给了这个号哪些模型（不受可见性影响）。' },
+        meta: { section: 'accounts', title: '账号模型' },
       },
       {
         path: 'models',
@@ -115,8 +111,7 @@ const routes: RouteRecordRaw[] = [
         component: ModelsView,
         meta: {
           section: 'models',
-          title: '模型',
-          subtitle: '哪些模型愿意暴露给 /v1/models。关掉的，DSH 下一次同步就看不到了。',
+          title: '模型目录',
         },
       },
       {
@@ -125,8 +120,7 @@ const routes: RouteRecordRaw[] = [
         component: KeysView,
         meta: {
           section: 'keys',
-          title: '密钥',
-          subtitle: '给程序用的凭据。浏览器会话和它是两套，互不影响。',
+          title: 'API 密钥',
         },
       },
       {
@@ -135,8 +129,7 @@ const routes: RouteRecordRaw[] = [
         component: CheckinView,
         meta: {
           section: 'checkin',
-          title: '签到',
-          subtitle: '每天自动签一次；这里能看历史，也能手动补一次。',
+          title: '签到记录',
         },
       },
       {
@@ -145,8 +138,7 @@ const routes: RouteRecordRaw[] = [
         component: SettingsView,
         meta: {
           section: 'settings',
-          title: '设置',
-          subtitle: '改密码、改签到时间、看网关信息。都是低频操作。',
+          title: '网关设置',
         },
       },
       // 兜底的 404 放在 ShellLayout 里：地址写错时还能看到导航条，不至于变成一屏白。

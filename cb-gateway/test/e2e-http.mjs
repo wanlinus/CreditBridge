@@ -99,6 +99,30 @@ const accountsApi = await (await fetch(base + '/api/accounts', { headers: bearer
 check('/api/accounts 带能力位', ['canLogin', 'canLogout', 'canRotateDevice', 'canVerify', 'opensWindow'].every((k) => typeof accountsApi.channels[0][k] === 'boolean'));
 // 表单式通道（loginMode=form）不该开空白窗。**不写死通道清单**——从通道注册表动态取。
 const { channels: registeredChannels } = await import('../src/channels/index.ts');
+const providers = registeredChannels.filter(c => [demo.channelId, traeDemo.channelId].includes(c.id));
+const originals = providers.map(({ modelsOf, catalogOf }) => ({ modelsOf, catalogOf }));
+let started = 0;
+let parallel = false;
+try {
+  providers.forEach((channel, i) => {
+    channel.catalogOf = async () => [];
+    channel.modelsOf = async () => {
+      started++;
+      if (i) throw new Error("模拟目录不可用");
+      await Promise.resolve();
+      parallel = started === providers.length;
+      return [{ id: "sample", name: "示例" }];
+    };
+  });
+  const response = await fetch(base + '/api/models/catalog', { headers: bearer });
+  const { channels } = await response.json();
+  check('独立通道并行读取', parallel, true);
+  check('并发不改变通道顺序', channels.map(c => c.channelId), registeredChannels.map(c => c.id));
+  check('失败通道保留错误', channels.find(c => c.channelId === providers[1].id).error, '模拟目录不可用');
+  check('其他通道目录可用', channels.find(c => c.channelId === providers[0].id).models[0]?.id, 'sample');
+} finally {
+  providers.forEach((channel, i) => Object.assign(channel, originals[i]));
+}
 const formChannels = registeredChannels.filter((c) => c.loginMode === 'form').map((c) => c.id).sort();
 check('表单式通道不开空白窗', accountsApi.channels.filter((c) => c.opensWindow === false).map((c) => c.id).sort(), formChannels);
 

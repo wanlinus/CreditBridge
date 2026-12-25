@@ -26,7 +26,7 @@ function shorten(url: string): string {
         <span class="open">打开 ↗</span>
       </a>
     </div>
-    <p class="note">已尝试自动打开新标签页；没看到就点上面的链接。</p>
+    <p class="note">未自动打开？请点击上方链接。</p>
   </div>
 </template>
 

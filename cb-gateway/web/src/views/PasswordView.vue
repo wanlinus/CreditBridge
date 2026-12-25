@@ -22,33 +22,16 @@ function onDone(): void {
   <div class="auth">
     <div class="panel">
       <h1>设置新密码</h1>
-      <p class="sub">首次使用必须先改掉默认密码，改完才能访问其他页面。</p>
+      <p class="sub">首次登录，请修改默认密码。</p>
 
       <PasswordForm :reset-on-success="false" @done="onDone" />
 
-      <p class="hint">改密不影响已生成的 API key，profile 不用跟着改。</p>
+      <p class="hint">已有 API 密钥继续有效。</p>
     </div>
   </div>
 </template>
 
 <style scoped>
-.auth {
-  min-height: 100vh;
-  display: grid;
-  place-items: center;
-  padding: 24px;
-}
-
-.panel {
-  width: 100%;
-  max-width: 380px;
-  background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow);
-  padding: 28px 26px 22px;
-}
-
 h1 {
   margin: 0;
   font-size: 19px;

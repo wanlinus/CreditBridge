@@ -42,43 +42,24 @@ async function submit() {
 
       <label class="field">
         <span>用户名</span>
-        <input v-model="username" name="username" autocomplete="username" />
+        <input v-model="username" name="username" autocomplete="username" required />
       </label>
 
       <label class="field">
         <span>密码</span>
-        <input v-model="password" type="password" name="password" autocomplete="current-password" autofocus />
+        <input v-model="password" type="password" name="password" autocomplete="current-password" required autofocus />
       </label>
 
-      <p v-if="error" class="err">{{ error }}</p>
+      <p v-if="error" role="alert" class="err">{{ error }}</p>
 
       <button type="submit" :disabled="busy">{{ busy ? '登录中…' : '登录' }}</button>
 
-      <p class="hint">
-        默认账号 <code>admin</code> / <code>admin</code>，首次登录后会强制改密。
-      </p>
+      <details class="hint"><summary>首次登录</summary>默认账号和密码均为 <code>admin</code>，登录后请改密。</details>
     </form>
   </div>
 </template>
 
 <style scoped>
-.auth {
-  min-height: 100vh;
-  display: grid;
-  place-items: center;
-  padding: 24px;
-}
-
-.panel {
-  width: 100%;
-  max-width: 340px;
-  background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow);
-  padding: 28px 26px 22px;
-}
-
 h1 {
   display: flex;
   align-items: center;

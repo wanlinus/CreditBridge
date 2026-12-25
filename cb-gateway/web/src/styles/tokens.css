@@ -1,21 +1,14 @@
-/*
- * 设计 token：从 v2 的 `src/ui/layout.ts` 的 `:root` **原样搬过来**。
- *
- * 为什么不重新设计：这四档状态色（`--ok` / `--warn` / `--bad` / `--muted`）是「同一概念
- * 同一颜色」的全部依据。499 那种「看起来像错误、实际是正常」的语义靠它表达，换一套
- * 色阶就会让人重新学一遍。搬过来是零成本的一致性。
- */
 :root {
   color-scheme: light;
 
-  --bg: #f6f7f9;
+  --bg: #f5f7fa;
   --card: #ffffff;
-  --card2: #f1f3f6;
-  --hover: #fafbfc;
+  --card2: #f0f4fa;
+  --hover: #f5f9ff;
   --line: #e2e5ea;
 
   --fg: #1f2328;
-  --muted: #68707d;
+  --muted: #5d6b80;
 
   --accent: #2563eb;
   --accent-weak: #eff4ff;
@@ -56,6 +49,5 @@
   --radius: 10px;
   --shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 1px 3px rgba(16, 24, 40, 0.06);
 
-  /* 内容区定宽。和 v2 的 `.wrap` 一致，换库时保持同样的阅读宽度。 */
-  --wrap: 1120px;
+  --wrap: 1200px;
 }

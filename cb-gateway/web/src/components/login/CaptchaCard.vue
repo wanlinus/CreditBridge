@@ -38,7 +38,7 @@ const src = computed(() => {
   <div class="captcha">
     <div class="head">
       <span class="type">{{ label }}</span>
-      <span class="hint">在上面的验证区里完成操作，通过后点下面的按钮</span>
+      <span class="hint">完成验证后请确认</span>
     </div>
     <iframe
       class="frame"

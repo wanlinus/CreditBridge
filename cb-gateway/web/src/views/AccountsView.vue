@@ -18,7 +18,7 @@
  * 轮询到授权链接 → 把链接填进那个窗口 → 后台等完成 → 刷新列表。
  * 细节和坑都在 `composables/useLoginTask.ts` 与 `LoginTaskPanel.vue` 的注释里。
  */
-import { computed, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
 import { getAccounts, refreshAccountCredits, refreshChannelCredits, type CreditRefreshRow } from '@/api/accounts';
@@ -26,7 +26,6 @@ import { getChannels, looksOf } from '@/api/channels';
 import { useAsync } from '@/composables/useAsync';
 import { useFlash } from '@/composables/useFlash';
 import { useLoginTask } from '@/composables/useLoginTask';
-import { refreshNavCounts } from '@/composables/useNavCounts';
 import { canAddAccount } from '@/utils/account';
 import AccountRow from '@/components/AccountRow.vue';
 import AddAccountPanel from '@/components/AddAccountPanel.vue';
@@ -66,15 +65,26 @@ const refreshingChannels = ref<Record<string, boolean>>({});
 const { flash, say } = useFlash({ duration: 6000 });
 
 /** 按注册表顺序分组，每行带上所属通道的能力位 + 手动刷新回来的余额覆盖。 */
-const groups = computed(() =>
-  channelList.value.map((channel) => ({
+const selected = ref('');
+const query = ref('');
+const groups = computed(() => {
+  const term = query.value.trim().toLowerCase();
+  const byChannel = new Map<string, typeof accounts.value>();
+  for (const account of accounts.value) {
+    if (term && ![account.label, account.id].some(value => value?.toLowerCase().includes(term))) continue;
+    const rows = byChannel.get(account.channelId);
+    if (rows) rows.push(account);
+    else byChannel.set(account.channelId, [account]);
+  }
+  return channelList.value.map(channel => ({
     channel,
-    rows: accounts.value
-      .filter((account) => account.channelId === channel.id)
-      .sort((a, b) => a.seq - b.seq)
-      .map((account) => ({ ...account, ...creditPatch.value[account.id] })),
-  })),
-);
+    rows: (byChannel.get(channel.id) ?? []).sort((a, b) => a.seq - b.seq)
+      .map(account => ({ ...account, ...creditPatch.value[account.id] })),
+  }));
+});
+const shownGroups = computed(() => groups.value.filter(group =>
+  (!selected.value || selected.value === group.channel.id) && (!query.value.trim() || group.rows.length),
+));
 
 /**
  * 把一次刷新结果落进界面，并**如实报告失败**。
@@ -120,23 +130,20 @@ async function refreshCreditsOfChannel(channelId: string): Promise<void> {
   }
 }
 
-const adding = ref(false);
+const adding = ref<string | null>(null);
+const addError = ref<string | null>(null);
+
+function openAdd(channelId = ''): void {
+  addError.value = null;
+  adding.value = channelId;
+}
 const actionError = ref<string | null>(null);
 
-/** 已经在点击栈里开好的空白窗。拿到授权链接就把它导航过去。 */
 let pendingWindow: Window | null = null;
-/** 那个窗口有没有真的被导航过。false = 还停在 `about:blank`。 */
-let pendingWindowUsed = false;
+let openWhenReady = false;
 
-/**
- * 收掉「开了但没用上」的空白窗。
- *
- * 短信验证码式登录（Loomy）**根本不会给出授权链接**——它要的是面板里那个输入框。
- * 但我们仍然在点击栈里开了窗（否则拿不到手势），于是不关的话，用户会多出一个
- * 永远停在 about:blank 的标签页，而且它和被取消的登录没有任何视觉关联。
- */
 function closeUnusedWindow(): void {
-  if (pendingWindow && !pendingWindowUsed && !pendingWindow.closed) {
+  if (pendingWindow && !pendingWindow.closed) {
     try {
       pendingWindow.close();
     } catch {
@@ -144,16 +151,23 @@ function closeUnusedWindow(): void {
     }
   }
   pendingWindow = null;
-  pendingWindowUsed = false;
+  openWhenReady = false;
 }
+
+onBeforeUnmount(closeUnusedWindow);
 
 const login = useLoginTask({
   onFirstUrl: (url) => {
     const win = pendingWindow;
-    pendingWindowUsed = true;
+    if (openWhenReady) {
+      openWhenReady = false;
+      if (navigator.userActivation?.isActive) window.open(url, '_blank', 'noopener,noreferrer');
+      return;
+    }
     if (!win || win.closed) return; // 被拦了：面板里始终有链接，不用额外提示。
     try {
       win.location.href = url;
+      pendingWindow = null;
     } catch {
       // 跨源赋值失败极少数情况下会抛（浏览器策略）。链接仍然在面板上。
     }
@@ -163,9 +177,8 @@ const login = useLoginTask({
     // 任务结束了，地址栏不该再带着它——否则刷新会恢复一个已经结束的任务面板。
     clearTaskQuery();
     if (settled.state === 'done') {
+      query.value = '';
       void accountsState.refresh();
-      // 新号已经进列表了，导航条上的「账号 N」也得跟上。
-      void refreshNavCounts();
     }
   },
 });
@@ -196,24 +209,27 @@ function rememberTask(channelId: string, taskId: string): void {
  * 打开失败（返回 null）也要继续：面板里会给出手动链接。
  */
 async function startLogin(channelId: string): Promise<void> {
-  adding.value = false;
+  if (login.busy.value) return;
+  addError.value = null;
   actionError.value = null;
 
-  // **只有 URL 式登录才开窗**：授权页必须借这次点击的手势先开好空白窗，否则被弹窗拦截。
-  // 表单式（短信验证码 / 粘贴 cookie）不产生授权地址，开了就是一个永远白着的标签页——
-  // 豆包和 Loomy 都会中这个。用通道自述的 `opensWindow` 判断，不按通道 id 分支。
   const channel = channelList.value.find((item) => item.id === channelId);
-  if (channel?.opensWindow !== false) {
-    pendingWindow = window.open('about:blank', '_blank');
-    pendingWindowUsed = false;
-  }
+  openWhenReady = channel?.opensWindow === false;
+  if (!openWhenReady) pendingWindow = window.open('about:blank', '_blank');
 
   try {
     const created = await login.start(channelId);
-    rememberTask(channelId, created.taskId);
+    if (adding.value !== null && selected.value) selected.value = channelId;
+    adding.value = null;
+    if (created.state === 'running') rememberTask(channelId, created.taskId);
   } catch (error) {
     closeUnusedWindow();
-    actionError.value = errorText(error);
+    if (adding.value !== null) {
+      addError.value = errorText(error);
+      login.reset();
+    } else {
+      actionError.value = errorText(error);
+    }
   }
 }
 
@@ -278,10 +294,8 @@ function refresh(): void {
   void channelsState.refresh();
 }
 
-/** 某一行改了数据（改名、停用、删除…）：重拉列表 + 刷新导航条计数。 */
 function onAccountChanged(): void {
   void accountsState.refresh();
-  void refreshNavCounts();
 }
 
 onMounted(() => {
@@ -305,23 +319,26 @@ onMounted(() => {
     -->
     <Toast v-if="flash" :text="flash.text" :tone="flash.tone" />
 
-    <div class="toolbar">
-      <button type="button" class="btn primary" :aria-expanded="adding" @click="adding = !adding">
-        {{ adding ? '收起' : '+ 添加账号' }}
-      </button>
-      <span class="grow" />
-      <button type="button" class="btn ghost sm" :disabled="loading" @click="refresh">
+    <Teleport defer to="#page-actions">
+      <input v-model="query" type="search" class="search" placeholder="搜索账号名称或 ID" aria-label="搜索账号" />
+      <button type="button" class="btn" :disabled="loading" @click="refresh">
         {{ loading ? '读取中…' : '刷新' }}
       </button>
-    </div>
+      <button type="button" class="btn primary" aria-haspopup="dialog" :disabled="!accountsState.data.value || login.busy.value" @click="openAdd(selected)">
+        + 添加账号
+      </button>
+    </Teleport>
 
     <AddAccountPanel
-      v-if="adding"
+      v-if="adding !== null"
+      :initial-channel="adding"
+      :busy="login.busy.value"
+      :error="addError"
       :channels="channelList"
       :accounts="accounts"
       :look="looks"
       @start="startLogin"
-      @close="adding = false"
+      @close="adding = null"
     />
 
     <LoginTaskPanel
@@ -336,24 +353,30 @@ onMounted(() => {
       @close="closeTask"
     />
 
-    <section v-for="group in groups" :key="group.channel.id" class="card">
+    <div class="filters" role="group" aria-label="按通道筛选">
+      <button :aria-pressed="!selected" @click="selected = ''">全部 {{ groups.reduce((sum, group) => sum + group.rows.length, 0) }}</button>
+      <button v-for="{ channel, rows } in groups" :key="channel.id"
+        :aria-pressed="selected === channel.id" @click="selected = channel.id">
+        {{ channel.label }} {{ rows.length }}
+      </button>
+    </div>
+    <p v-if="query.trim() && !shownGroups.length" class="empty">未找到账号 <button class="btn sm" @click="query = ''">清除搜索</button></p>
+    <section v-for="group in shownGroups" :key="group.channel.id" class="card">
       <div class="title">
         <ChannelIcon
           :icon="looks(group.channel.id, group.channel.label).icon"
           :letter="looks(group.channel.id, group.channel.label).letter"
-          :size="18"
+          :size="21"
           :alt="group.channel.label"
         />
-        <span>{{ group.channel.label }}</span>
-        <code>{{ group.channel.idPrefix }}</code>
+        <span :title="versionText(group.channel)">{{ group.channel.label }}</span>
+
         <span
           v-if="versionText(group.channel)"
           class="version"
           :title="`报给上游的客户端版本号：${versionText(group.channel)}`"
         >{{ versionText(group.channel) }}</span>
-        <span class="muted small">
-          {{ group.rows.length }} 个账号{{ group.channel.multiAccount ? '' : ' · 单账号通道' }}
-        </span>
+        <span v-if="!group.channel.multiAccount" class="muted small">单账号通道</span>
         <span v-if="!group.channel.canLogin" class="muted small">· 不支持自助登录</span>
         <span class="grow" />
         <!--
@@ -374,18 +397,15 @@ onMounted(() => {
           v-if="group.channel.canLogin && canAdd(group.channel.id)"
           type="button"
           class="btn sm"
-          @click="startLogin(group.channel.id)"
+          aria-haspopup="dialog"
+          :disabled="login.busy.value"
+          @click="openAdd(group.channel.id)"
         >
           + 添加
         </button>
       </div>
 
-      <div class="body flush">
-        <p v-if="group.rows.length === 0" class="empty">
-          还没有账号。{{
-            group.channel.canLogin ? '点右上「+ 添加」登录一个。' : '这个通道不支持自助登录。'
-          }}
-        </p>
+      <div v-if="group.rows.length" class="body flush">
         <AccountRow
           v-for="account in group.rows"
           :key="account.id"
@@ -399,59 +419,39 @@ onMounted(() => {
       </div>
     </section>
 
-    <p class="foot">
-      一个账号 = 该通道下的一个上游号，模型 id 的前半段就是它（<code>wb-1/hy4free</code>）——
-      DSH 里选哪个 id 就是在选花谁的钱。加号、删号之后回 DSH 设置页重新「获取可用模型」，
-      模型清单是快照，不会自己变。
-    </p>
+
   </div>
 </template>
 
 <style scoped>
-.toolbar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-bottom: 14px;
-}
-
-.alert span {
-  flex: 1;
-  min-width: 240px;
-}
-
-.card .title {
+.alert span { flex: 1; overflow-wrap: anywhere; }
+.filters { margin-bottom: 10px; gap: 4px; }
+.filters button { padding: 5px 10px; }
+.card { margin-bottom: 10px; border-radius: 8px; }
+.card > .title {
+  padding: 7px 14px;
   gap: 8px;
+  font-size: 14px;
+  background: #f9fbfe;
 }
-
-/* 版本号比通道名弱、比 `idPrefix` 更弱：它是排查用的辅助信息，不该抢视线。 */
-.card .title .version {
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
+.title:only-child { border-bottom: 0; }
+.version {
   color: var(--muted);
-  background: var(--surface-2, rgba(127, 127, 127, 0.12));
-  border-radius: 4px;
-  padding: 1px 6px;
+  font-size: 11px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 40ch;
+  max-width: min(28vw, 40ch);
 }
-
-.card .body.flush {
-  padding: 4px 8px 12px;
+@media (min-width: 601px) {
+  .title .btn { padding: 3px 9px; }
 }
-
-.empty {
-  margin: 8px 0 4px 24px;
-  color: var(--muted);
-  font-size: 12px;
-}
-
-.foot {
-  color: var(--muted);
-  font-size: 12px;
-  margin: 4px 0 0;
+@media (max-width: 600px) {
+  .filters { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 3px; }
+  .filters button { white-space: nowrap; min-height: 34px; }
+  .card > .title { padding: 6px 10px; gap: 5px; }
+  .version { display: none; }
 }
 </style>

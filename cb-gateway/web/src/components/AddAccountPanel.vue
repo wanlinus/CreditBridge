@@ -1,15 +1,5 @@
 <script setup lang="ts">
-/**
- * 「添加账号」面板：先选平台，再起登录。
- *
- * 旧页面把这个动作放在页面顶部一个按钮里，展开后是一排 radio。这里保留「先选平台」的顺序，
- * 但把**为什么某个平台点不了**写在选项上——单账号通道已经有号时它是灰的，而用户此刻想的
- * 往往是「我想换号」，提示必须直接告诉他用那一行的「重新登录」。
- *
- * 面板本身不发请求：起任务由父组件做，因为「开空白窗」要发生在点击事件的同一轮里
- * （弹窗拦截），那件事必须在最外层做。
- */
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 
 import type { AccountRow, ChannelCapability } from '@/api/accounts';
 import type { ChannelLook } from '@/api/channels';
@@ -17,6 +7,9 @@ import { canAddAccount } from '@/utils/account';
 import ChannelIcon from '@/components/ChannelIcon.vue';
 
 const props = defineProps<{
+  initialChannel: string;
+  busy: boolean;
+  error: string | null;
   channels: ChannelCapability[];
   accounts: AccountRow[];
   /**
@@ -41,130 +34,103 @@ const blocked = (channel: ChannelCapability) => !canAddAccount(channel, props.ac
 
 const options = computed(() => props.channels.filter((channel) => channel.canLogin));
 
-const selected = ref<string>(options.value.find((channel) => !blocked(channel))?.id ?? '');
+const available = options.value.filter(channel => !blocked(channel));
+const selected = ref(available.find(channel => channel.id === props.initialChannel)?.id ?? available[0]?.id ?? '');
+const current = computed(() => options.value.find(channel => channel.id === selected.value && !blocked(channel)));
+const dialog = ref<HTMLDialogElement>();
 
-/**
- * 顶栏提示。**按选中通道自述的 `opensWindow` 说话**：
- * URL 式登录会开新标签页去授权，表单式（短信/cookie）不会——提示必须跟得上，
- * 否则用户点完发现没开窗会以为坏了。
- */
-const hintText = computed(() => {
-  const channel = options.value.find((item) => item.id === selected.value);
-  if (channel?.opensWindow === false) return '选一个平台，会在弹窗里完成登录';
-  return '选一个平台，会打开新标签页去授权';
-});
+onMounted(() => dialog.value?.showModal());
+onBeforeUnmount(() => dialog.value?.close());
 
-function hint(channel: ChannelCapability): string {
-  if (blocked(channel)) return `只支持一个账号，已有 ${countOf(channel.id)} 个；换号用那行的「重新登录」`;
-  if (!channel.multiAccount) return '只支持一个账号';
-  return `${countOf(channel.id)} 个账号`;
+function dismiss(): void {
+  if (!props.busy) emit('close');
+}
+
+function submit(): void {
+  if (current.value && !props.busy) emit('start', current.value.id);
 }
 </script>
 
 <template>
-  <div class="panel add-account">
-    <div class="head">
-      <span class="title">添加账号</span>
-      <span class="muted">{{ hintText }}</span>
-      <span class="grow" />
-      <button type="button" class="btn sm ghost" @click="emit('close')">取消</button>
-    </div>
-
-    <div v-if="options.length === 0" class="empty">没有支持自助登录的通道。</div>
-
-    <div v-else class="options" role="radiogroup" aria-label="平台">
-      <label v-for="channel in options" :key="channel.id" class="opt" :class="{ off: blocked(channel) }">
-        <input v-model="selected" type="radio" name="channel" :value="channel.id" :disabled="blocked(channel)" />
-        <ChannelIcon
-          :icon="look(channel.id, channel.label).icon"
-          :letter="look(channel.id, channel.label).letter"
-          :size="16"
-          :alt="channel.label"
-        />
-        <span class="name">{{ channel.label }}</span>
-        <span class="tag">{{ hint(channel) }}</span>
-      </label>
-    </div>
-
-    <div class="foot">
-      <button type="button" class="btn primary" :disabled="!selected" @click="emit('start', selected)">
-        确认登录
-      </button>
-      <span class="muted small">
-        授权完成后这个号会自动出现在列表里；中途可以取消，最长等 5 分钟。
-      </span>
-    </div>
-  </div>
+  <dialog ref="dialog" aria-labelledby="add-title" @cancel.prevent="dismiss" @click.self="dismiss">
+    <form @submit.prevent="submit" :aria-busy="busy">
+      <header>
+        <h2 id="add-title">添加账号</h2>
+        <button type="button" class="close" aria-label="关闭" :disabled="busy" @click="dismiss">×</button>
+      </header>
+      <div class="options" role="radiogroup" aria-label="选择通道">
+        <p v-if="!options.length" class="muted">暂无支持自助登录的通道</p>
+        <label v-for="channel in options" :key="channel.id" :class="{ blocked: blocked(channel) }">
+          <ChannelIcon
+            :icon="look(channel.id, channel.label).icon"
+            :letter="look(channel.id, channel.label).letter"
+            :size="26"
+            alt=""
+          />
+          <span>{{ channel.label }}</span>
+          <small>{{ blocked(channel) ? '请使用重新登录' : countOf(channel.id) + ' 个账号' }}</small>
+          <input v-model="selected" type="radio" name="channel" :value="channel.id"
+            :disabled="busy || blocked(channel)" :autofocus="selected === channel.id" />
+        </label>
+        <p v-if="error" role="alert" class="err">{{ error }}</p>
+      </div>
+      <footer>
+        <span v-if="current" class="muted small">{{ current.opensWindow === false ? '在此登录' : '新标签页授权' }}</span>
+        <span class="grow" />
+        <button type="button" class="btn" :disabled="busy" @click="dismiss">取消</button>
+        <button type="submit" class="btn primary" :disabled="busy || !current">
+          {{ busy ? '连接中…' : '确认登录' }}
+        </button>
+      </footer>
+    </form>
+  </dialog>
 </template>
 
 <style scoped>
-.panel {
-  border: 1px solid var(--accent);
-  border-radius: var(--radius);
-  background: var(--accent-weak);
-  padding: 12px 14px;
-  margin-bottom: 16px;
-}
-
-.head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-bottom: 10px;
-}
-
-.title {
-  font-weight: 600;
-  font-size: 13px;
-}
-
-.options {
-  display: grid;
-  gap: 6px;
-}
-
-.opt {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
+:global(html:has(dialog[open])) { overflow: hidden; }
+dialog {
+  width: min(460px, calc(100% - 28px));
+  max-height: 90dvh;
+  padding: 0;
+  border: 0;
+  border-radius: 14px;
   background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: 8px;
+  color: var(--fg);
+  box-shadow: 0 20px 72px #091a3c40;
+}
+dialog::backdrop { background: rgb(10 24 51 / 48%); }
+form { display: flex; flex-direction: column; max-height: 90dvh; }
+header, footer, label { display: flex; align-items: center; gap: 10px; }
+header { padding: 18px 20px 14px; justify-content: space-between; }
+h2 { margin: 0; font-size: 18px; }
+.close {
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 24px;
   cursor: pointer;
-  font-size: 13px;
 }
-
-.opt:has(input:checked) {
-  border-color: var(--accent);
+.close:hover { background: var(--card2); }
+.options { display: grid; gap: 8px; padding: 4px 20px 20px; overflow-y: auto; }
+label {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 13px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
 }
-
-.opt.off {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-
-.name {
-  font-weight: 500;
-}
-
-.tag {
-  margin-left: auto;
-  color: var(--muted);
-  font-size: 11px;
-}
-
-.foot {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-top: 10px;
-}
-
-.empty {
-  color: var(--muted);
-  font-size: 13px;
+label:hover { background: var(--hover); }
+label:has(:checked) { background: var(--accent-weak); border-color: var(--accent); }
+label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+label.blocked { opacity: .6; cursor: not-allowed; }
+small { color: var(--muted); margin-left: auto; }
+input { margin: 0; width: 16px; height: 16px; accent-color: var(--accent); flex: none; }
+footer { border-top: 1px solid var(--line); padding: 16px 20px; flex-wrap: wrap; }
+@media (max-width: 400px) {
+  footer { padding: 12px; gap: 6px; }
+  footer .btn { padding-inline: 10px; }
 }
 </style>

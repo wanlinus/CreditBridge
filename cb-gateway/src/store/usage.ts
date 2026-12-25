@@ -385,26 +385,22 @@ export function usageDurations(filter: UsageFilter, since: number): number[] {
   return rows.map((row) => num(row.duration_ms));
 }
 
-/**
- * 一个窗口内按账号的 token 合计。不复用 `usageAccountGroups()`：那个还算了四列，而且必须
- * `ORDER BY MIN(id)`，那一步在 9000 行上 4.8ms，而这里不要排序、只要 1.9ms。
- *
- * 键的归一规则必须和 `usageAccountGroups()` 一致（空账号归 `(未标注)`）——两处口径分叉的话，
- * 账号列表页和概览页会对同一个号显示不同数字，而两个数都不会报错。
- */
-export function usageAccountTokens(filter: UsageFilter, since: number): Record<string, number> {
+// 同一批账本记录只做一次账号分组，保留当天没有请求与请求用量为零的区别。
+export function usageAccountTokens(filter: UsageFilter, since: number, today: number) {
   const { sql, params } = whereOf(filter, since);
-  const rows = db
-    .prepare(
-      `SELECT COALESCE(NULLIF(account, ''), '(未标注)')                            AS k,
-              COALESCE(SUM(COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0)), 0) AS tokens
-         FROM usage_record ${sql}
-        GROUP BY k`,
-    )
-    .all(...params) as any[];
-  const out: Record<string, number> = {};
-  for (const row of rows) out[String(row.k)] = num(row.tokens);
-  return out;
+  const rows = db.prepare(
+    `SELECT COALESCE(NULLIF(account, ''), '(未标注)') AS k,
+            SUM(COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0)) AS total,
+            SUM(COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0)) FILTER (WHERE ts >= ?) AS today
+       FROM usage_record ${sql} GROUP BY k`,
+  ).all(today, ...params) as { k: string; total: number; today: number | null }[];
+  const tokensTotal: Record<string, number> = {};
+  const tokensToday: Record<string, number> = {};
+  for (const row of rows) {
+    tokensTotal[row.k] = num(row.total);
+    if (row.today !== null) tokensToday[row.k] = num(row.today);
+  }
+  return { tokensTotal, tokensToday };
 }
 
 /** 徽标每 60 秒轮询一次，只要这三个数字；原先调 `usageSummary()` 实测 4.92ms，这条 0.033ms。 */

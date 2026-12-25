@@ -243,17 +243,17 @@ async function remove(): Promise<void> {
 
     <!-- 只解释**这一行真的有**的动作：WorkBuddy 没有换设备号，就不该在这里讲 9074。 -->
     <p v-if="open && !confirming && hasHint" class="hint">
-      <template v-if="channel.canLogin">重新登录会用同一个上游账号再走一遍授权，会重新覆盖这个号的凭据。</template>
-      <template v-if="channel.canLogout">上游退出只注销会话，账号和凭据都留着。</template>
+      <template v-if="channel.canLogin">重新登录将覆盖当前凭据。</template>
+      <template v-if="channel.canLogout">上游退出保留本地账号和凭据。</template>
       <template v-if="channel.canRotateDevice">
-        换设备号只影响这个号——<b>签到报 9074 是上游瞬时爆满，换设备号解决不了</b>。
+        仅影响此账号，无法解决签到错误 9074。
       </template>
     </p>
 
     <div v-if="confirming" class="confirm">
       <span>
         删除 <code>{{ account.id }}</code>？它名下的 <code>{{ account.idPrefix }}-{{ account.seq }}/…</code>
-        这批模型 id 会从模型列表里消失，DSH 里要重新「获取可用模型」。不可撤销。
+        关联模型将从列表移除，删除后无法恢复。
       </span>
       <button type="button" class="btn sm" :disabled="busy" @click="confirming = false">取消</button>
       <button type="button" class="btn sm danger" :disabled="busy" @click="remove">确认删除</button>
@@ -264,10 +264,8 @@ async function remove(): Promise<void> {
 </template>
 
 <style scoped>
-.row {
-  padding: 4px 4px 4px 24px;
-  border-radius: 8px;
-}
+.row { padding: 5px 14px; }
+.row + .row { border-top: 1px solid var(--line); }
 
 .row:hover {
   background: var(--hover);
@@ -281,9 +279,8 @@ async function remove(): Promise<void> {
 .main {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
-  padding: 4px 0;
   font-size: 13px;
 }
 
@@ -302,7 +299,7 @@ async function remove(): Promise<void> {
   padding: 1px 4px;
   border-radius: 5px;
   cursor: text;
-  max-width: 200px;
+  max-width: clamp(90px, 14vw, 200px);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -336,7 +333,7 @@ async function remove(): Promise<void> {
 .upstream {
   color: var(--muted);
   font-size: 11px;
-  max-width: 140px;
+  max-width: clamp(70px, 10vw, 140px);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -389,7 +386,7 @@ async function remove(): Promise<void> {
 .acts {
   display: inline-flex;
   gap: 4px;
-  min-width: 140px;
+  min-width: 0;
   justify-content: flex-end;
 }
 
@@ -451,5 +448,18 @@ async function remove(): Promise<void> {
 
 .flash.bad {
   color: var(--bad);
+}
+@media (max-width: 600px) {
+  .row { padding: 6px 9px; }
+  .main { gap: 4px; }
+  .main > .grow { display: none; }
+  .acts .btn { padding-inline: 6px; }
+  .cell { min-width: 0; }
+  .mini { margin: 0; min-width: 22px; height: 30px; }
+  .acts { margin-left: auto; }
+}
+@media (min-width: 601px) {
+  .acts .btn { padding: 3px 8px; }
+  .acts { min-width: 128px; }
 }
 </style>

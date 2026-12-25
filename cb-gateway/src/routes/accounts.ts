@@ -7,7 +7,7 @@ import { Hono } from 'hono';
 import type { AppEnv } from '../app.ts';
 import type { Account } from '../types.ts';
 import { channelById, channels } from '../channels/index.ts';
-import { accountsOf, getAccount, listAccounts, markInvalid, markReady, removeAccount, setStatus, updateAccount } from '../core/accounts.ts';
+import { accountsOf, accountsByChannel, getAccount, listAccounts, markInvalid, markReady, removeAccount, setStatus, updateAccount } from '../core/accounts.ts';
 import { capabilitiesOf } from '../core/channel-info.ts';
 import { accountsWithSpend, buildCredits, refreshCredits } from '../core/credits.ts';
 import { buildBadge } from '../core/badge.ts';
@@ -32,18 +32,20 @@ function accountWithChannel(id: string): { account: Account; channel: NonNullabl
 // ---------------------------------------------------------------- JSON API
 
 accountsRoutes.get('/api/accounts', async (c) => {
-  const accounts = listAccounts(CHANNEL_IDS);
+  const groups = accountsByChannel();
+  const accounts = listAccounts(CHANNEL_IDS, groups);
   // 组装逻辑和界面共用 `accountsWithSpend()`：几处各写一遍的话，键名拼错的表现是
   // 「某个页面的今日用量全是 0」，而账本里明明有数——不报错，只能靠人眼发现。
   const { credits, tokensToday, tokensTotal } = await accountsWithSpend(accounts);
   return c.json({
     accounts: accounts.map((account) => {
       const snapshot = credits[account.id];
+      const channel = channelById(account.channelId);
       return {
         id: account.id,
         channelId: account.channelId,
-        channelLabel: channelById(account.channelId)?.label || account.channelId,
-        idPrefix: channelById(account.channelId)?.idPrefix || '',
+        channelLabel: channel?.label || account.channelId,
+        idPrefix: channel?.idPrefix || '',
         seq: account.seq,
         label: account.label,
         status: account.status,
@@ -79,7 +81,7 @@ accountsRoutes.get('/api/accounts', async (c) => {
       ...capabilitiesOf(channel),
       /** 上游会不会报 token 用量。`false` 的通道在账本里恒为 0，界面显示 `—`——「统计不到」和「确实没用过」是两回事。 */
       reportsTokens: channel.reportsTokens !== false,
-      accounts: accountsOf(channel.id).map((account) => account.id),
+      accounts: (groups.get(channel.id) ?? []).map((account) => account.id),
     })),
   });
 });

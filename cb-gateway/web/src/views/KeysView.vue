@@ -27,7 +27,6 @@ import { computed, ref } from 'vue';
 
 import { createKey, getKeys, type ApiKey } from '@/api/keys';
 import { useAsync } from '@/composables/useAsync';
-import { refreshNavCounts } from '@/composables/useNavCounts';
 import { copyText } from '@/utils/clipboard';
 import KeyRow from '@/components/KeyRow.vue';
 import { errorText } from '@/utils/error';
@@ -37,6 +36,12 @@ const state = useAsync(getKeys);
 const keys = computed<ApiKey[]>(() => state.data.value?.keys ?? []);
 const enabledCount = computed(() => keys.value.filter((key) => key.enabled).length);
 
+const query = ref('');
+const filtered = computed(() => {
+  const term = query.value.trim().toLowerCase();
+  if (!term) return keys.value;
+  return keys.value.filter(key => [key.label, key.prefix].some(value => value.toLowerCase().includes(term)));
+});
 const creating = ref(false);
 const draftLabel = ref('');
 const busy = ref(false);
@@ -45,21 +50,17 @@ const actionError = ref<string | null>(null);
 const fresh = ref<{ key: ApiKey; secret: string } | null>(null);
 const freshCopied = ref(false);
 
-/**
- * 数据变了：重拉列表 + 刷新导航条计数。
- *
- * 计数必须跟着刷新，否则新建一把 key 之后导航条还是「密钥 0」——看起来像没建成。
- */
 function reload(): void {
   void state.refresh();
-  void refreshNavCounts();
 }
 
 async function submit(): Promise<void> {
+  if (busy.value || !draftLabel.value.trim()) return;
   busy.value = true;
   actionError.value = null;
   try {
     const created = await createKey(draftLabel.value.trim());
+    query.value = '';
     fresh.value = created;
     freshCopied.value = false;
     draftLabel.value = '';
@@ -93,24 +94,23 @@ const loading = computed(() => state.loading.value);
       <button type="button" class="btn sm" @click="actionError = null">知道了</button>
     </p>
 
-    <div class="toolbar">
+    <Teleport defer to="#page-actions">
+      <button type="button" class="btn" :disabled="loading" @click="state.refresh()">
+        {{ loading ? '读取中…' : '刷新' }}
+      </button>
       <button type="button" class="btn primary" @click="creating = !creating">
         {{ creating ? '收起' : '+ 新建密钥' }}
       </button>
-      <span class="grow" />
-      <button type="button" class="btn ghost sm" :disabled="loading" @click="state.refresh()">
-        {{ loading ? '读取中…' : '刷新' }}
-      </button>
-    </div>
+    </Teleport>
 
     <div v-if="creating" class="panel">
       <input
         v-model="draftLabel"
         class="field"
         maxlength="60"
-        placeholder="给这把起个名字，例如「DSH 笔记本」"
+        placeholder="密钥名称，如 DSH 笔记本"
         aria-label="密钥名字"
-        @keydown.enter="submit"
+        @keydown.enter="!$event.isComposing && submit()" @keydown.esc="!busy && (creating = false)"
       />
       <button type="button" class="btn primary" :disabled="busy || draftLabel.trim() === ''" @click="submit">
         创建
@@ -122,52 +122,36 @@ const loading = computed(() => state.loading.value);
     <div v-if="fresh" class="fresh">
       <div class="fresh-head">
         <b>已创建：{{ fresh.key.label }}</b>
-        <span class="muted">把它填进 DSH 的「API key」或脚本的 <code>Authorization: Bearer</code></span>
       </div>
       <pre class="secret">{{ fresh.secret }}</pre>
       <div class="fresh-acts">
         <button type="button" class="btn sm" @click="copyFresh">{{ freshCopied ? '已复制' : '复制' }}</button>
         <button type="button" class="btn sm ghost" @click="fresh = null">收起</button>
-        <!--
-          这里早先写的是「忘了也没事：列表里点显示还能再看一次」——而那个按钮在
-          2026-11-22 就已经删掉了（明文不再落库）。一句话说反，用户就会关掉这个框
-          去列表里找，然后发现找不到、以为界面坏了。所以必须写明**真的取不回来**。
-        -->
-        <span class="muted small">关掉之后就取不回来了（库里只存哈希）。忘了复制就删掉重建一把。</span>
+        <span class="muted small">请妥善保存密钥。</span>
       </div>
     </div>
 
     <section class="card">
       <div class="title">
-        密钥
-        <span class="count">
-          {{ keys.length }} 把<template v-if="enabledCount !== keys.length">（{{ enabledCount }} 把启用中）</template>
-        </span>
+        <input class="search" v-model="query" type="search" aria-label="搜索密钥" placeholder="搜索名称或密钥前缀" />
+        <span class="grow" />
+        <span class="count">已启用 {{ enabledCount }} / {{ keys.length }}</span>
       </div>
       <div class="body flush">
-        <KeyRow v-for="item in keys" :key="item.id" :item="item" @changed="reload" />
+        <KeyRow v-for="item in filtered" :key="item.id" :item="item" @changed="reload" />
+        <p v-if="keys.length && !filtered.length" class="empty">未找到匹配密钥 <button class="btn sm" @click="query = ''">清除搜索</button></p>
         <p v-if="keys.length === 0 && !loading" class="empty">
-          还没有密钥。没有它，DSH 和脚本就只能靠浏览器会话——而那本来不是给程序用的。
+          创建密钥后即可连接 DSH 或脚本。
         </p>
       </div>
     </section>
 
-    <p class="foot">
-      用法：请求头 <code>Authorization: Bearer sk-…</code>。浏览器会话和 API key 是
-      <b>两套独立凭据</b>：改密码不会让 key 失效，吊销一把 key 也不会把你踢下线。
-      <template v-if="keys.length">当前 {{ keys.length }} 把，停用的那把用它发请求会 401。</template>
-    </p>
+    <p class="foot">请求头 <code>Authorization: Bearer sk-…</code></p>
   </div>
 </template>
 
 <style scoped>
-.toolbar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-bottom: 14px;
-}
+
 
 .panel {
   display: flex;

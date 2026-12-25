@@ -7,7 +7,7 @@ import type { AppEnv } from '../app.ts';
 import type { ChatOutcome } from '../types.ts';
 import { log } from '../logger.ts';
 import { channels } from '../channels/index.ts';
-import { accountsOf, applyFailure, checkUsable, markInvalid } from '../core/accounts.ts';
+import { accountsByChannel, applyFailure, checkUsable, markInvalid } from '../core/accounts.ts';
 import { resolveModel, toExternalModel, unknownModelMessage } from '../core/router.ts';
 import { recordChatUsage } from '../ledger.ts';
 import { isCredentialError } from '../shared/credential-error.ts';
@@ -24,11 +24,12 @@ export const openaiRoutes = new Hono<AppEnv>();
 // 账号一多就超时返回空列表，表现成「模型全没了」，过一轮又回来。
 export async function modelListPayload(): Promise<{ object: 'list'; data: any[] }> {
   // 先按通道 + 账号摊平成一张任务表，再一次性并发，最后按原顺序拼回去（顺序是用户看到的顺序）。
+  const groups = accountsByChannel();
   const tasks: { channel: (typeof channels)[number]; account: any }[] = [];
   for (const channel of channels) {
     // 可见性按 `idPrefix` 记，不含账号——隐藏一个模型时不该对每个号各勾一次。
     if (!isListed(channel.idPrefix)) continue;
-    for (const account of accountsOf(channel.id)) tasks.push({ channel, account });
+    for (const account of groups.get(channel.id) ?? []) tasks.push({ channel, account });
   }
 
   const results = await Promise.all(
@@ -129,8 +130,12 @@ openaiRoutes.post('/chat/completions', async (c) => {
     recordChatUsage(usage, modelId, effort, started, status, channel.id, account.id);
   };
   const settleLater = (status: number) => {
-    const timeout = new Promise<void>((resolve) => setTimeout(resolve, 20_000).unref?.());
-    void Promise.race([usageReady, timeout]).then(() => bookUsage(status));
+    const timer = setTimeout(() => bookUsage(status), 20_000);
+    timer.unref();
+    void usageReady.then(() => {
+      clearTimeout(timer);
+      bookUsage(status);
+    });
   };
 
   let outcome: ChatOutcome;

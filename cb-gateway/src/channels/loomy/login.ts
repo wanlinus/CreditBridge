@@ -151,7 +151,7 @@ async function runCookieImport(
 
 /**
  * 跑一次登录。`onPrompt` 会先问「用哪种方式」，再问该方式需要的那一条输入。
- * `onUrl` 只在浏览器授权分支出现——前端拿到它要把已经开好的窗口导航过去。
+ * `onUrl` 只在浏览器授权分支出现。
  */
 export async function runLoomyLogin(
   options: { onUrl?: (url: string) => void; onPrompt?: (prompt: LoginPrompt) => Promise<string>; signal?: AbortSignal } = {},

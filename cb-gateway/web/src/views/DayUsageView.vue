@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 单日用量：某一天按 24 小时拆开，指标可切「Token / 等效费用」。
+ * 单日用量：某一天按 24 小时拆开，指标可切「Token / 折合费用」。
  *
  * ## 为什么是独立路由而不是概览页里垫一块
  *
@@ -15,7 +15,7 @@
  *
  * ## 峰谷底色
  *
- * 柱子的深色版本 = 官方峰时段（工作日 9-12 / 14-18）。这不是装饰：切到「等效费用」时，
+ * 柱子的深色版本 = 官方峰时段（工作日 9-12 / 14-18）。这不是装饰：切到「折合费用」时，
  * 峰时段的柱子会明显更高，那正是「为什么早上那批特别贵」的答案。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
@@ -244,24 +244,24 @@ const totals = computed(() => state.data.value?.totals ?? null);
     <!-- 顶部：日期 + 前后一天 + 指标切换 -->
     <div class="head">
       <div class="daynav">
-        <button type="button" class="btn ghost" title="前一天" @click="go(-1)">‹</button>
+        <button type="button" class="btn ghost" aria-label="前一天" title="前一天" @click="go(-1)">‹</button>
         <b class="date">{{ date }}</b>
         <span v-if="weekdayLabel" class="dim">{{ weekdayLabel }}</span>
-        <button type="button" class="btn ghost" :disabled="isToday" title="后一天" @click="go(1)">›</button>
+        <button type="button" class="btn ghost" :disabled="isToday" aria-label="后一天" title="后一天" @click="go(1)">›</button>
         <button v-if="!isToday" type="button" class="btn ghost small" @click="go(9999)">回到今天</button>
         <span v-if="state.data.value?.isPeakDay === false" class="tag">周末 · 全天空闲价</span>
         <span v-if="account" class="tag">仅 {{ account }}</span>
       </div>
       <div class="switch">
-        <button type="button" :class="['seg', { on: metric === 'token' }]" @click="metric = 'token'">Token</button>
-        <button type="button" :class="['seg', { on: metric === 'cost' }]" @click="metric = 'cost'">等效费用</button>
+        <button type="button" :class="['seg', { on: metric === 'token' }]" :aria-pressed="metric === 'token'" @click="metric = 'token'">Token</button>
+        <button type="button" :class="['seg', { on: metric === 'cost' }]" :aria-pressed="metric === 'cost'" @click="metric = 'cost'">折合费用</button>
       </div>
     </div>
 
-    <CardPanel :title="`按小时（${metric === 'cost' ? '等效费用' : 'Token'}）`">
+    <CardPanel :title="`按小时（${metric === 'cost' ? '折合费用' : 'Token'}）`">
       <template #actions>
-        <span class="dim">实色 = 高峰时段（工作日 9-12 / 14-18），浅色 = 空闲</span>
-        <button type="button" class="btn ghost small" @click="state.refresh()">刷新</button>
+        <span class="dim">深色为高峰，浅色为空闲</span>
+        <button type="button" class="btn ghost small"  :disabled="state.loading.value" @click="state.refresh()">{{ state.loading.value ? '刷新中…' : '刷新' }}</button>
       </template>
       <!--
         容器**永远存在**，加载态用一层覆盖文字，不用 v-if 把容器摘掉。
@@ -280,10 +280,9 @@ const totals = computed(() => state.data.value?.totals ?? null);
     <CardPanel title="全天明细" flush>
       <template #actions>
         <span class="dim">
-          折合费用是按 DeepSeek 官方价目算的<b>参照值，不是账单</b>
+          按 DeepSeek 价格估算
           <template v-if="(totals?.assumedCachedTokens ?? 0) > 0">
-            · 「推算缓存」= 上游报的原值 + Trae 按<b>这一天实测平均命中率</b>折算的部分
-            （其中 <b>{{ fmtTokens(totals?.assumedCachedTokens) }}</b> 是折算的）
+            · 含估算缓存 {{ fmtTokens(totals?.assumedCachedTokens) }} Token
           </template>
         </span>
       </template>
@@ -344,6 +343,7 @@ const totals = computed(() => state.data.value?.totals ?? null);
 }
 
 .daynav {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 8px;

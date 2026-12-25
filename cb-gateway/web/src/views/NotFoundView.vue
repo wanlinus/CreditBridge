@@ -13,25 +13,21 @@
  *    `fullPath` 是**去掉 base 之后**的路径。base 现在是 `/`，两者碰巧一样，但这条
  *    依赖不该存在：要的永远是「用户敲了什么」，所以读浏览器原文。
  */
-const path = window.location.pathname + window.location.search;
+const path = window.location.pathname;
 </script>
 
 <template>
   <div class="card">
     <div class="body">
-      <p>
-        路径 <code>{{ path }}</code> 在网关里不存在。
-      </p>
-      <p class="muted">
-        如果你是直接敲的地址，检查一下拼写；如果是从别处点过来的，那个链接过期了。
-      </p>
-      <p><router-link to="/">回概览</router-link></p>
+      <p class="muted">请检查地址 <code>{{ path }}</code></p>
+      <router-link class="btn primary" to="/">返回概览</router-link>
     </div>
   </div>
 </template>
 
 <style scoped>
 p {
+  overflow-wrap: anywhere;
   margin: 0 0 10px;
   font-size: 13px;
   line-height: 1.8;

@@ -31,6 +31,7 @@ check('没给 label 时用「账号N」', [wb2.id, wb2.label], ['wb-2', '账号2
 check('账号按序号排序', accounts.accountsOf('workbuddy').map((a) => a.id), ['wb-1', 'wb-2']);
 
 const tr1 = accounts.addAccount({ channelId: 'trae', idPrefix: 'tr', credential: {} });
+check('批量读取保留通道顺序和账号序号', accounts.listAccounts(['trae', 'missing', 'workbuddy']).map(a => a.id), ['tr-1', 'wb-1', 'wb-2']);
 check('不同通道各排各的序号', tr1.id, 'tr-1');
 
 // ---- 3. 序号只增不减 ----
