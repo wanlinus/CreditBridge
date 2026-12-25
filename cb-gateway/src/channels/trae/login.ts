@@ -14,6 +14,7 @@ import type { LoginResult, TraeCredential } from '../../types.ts';
 import { STATE_DIR } from '../../shared/paths.ts';
 import { writeFileAtomic } from '../../shared/atomic-write.ts';
 import { jwtExpiry, mintSelfDeviceId, ACCOUNT_BASE, TRAE_BUILD_VERSION, TRAE_CLIENT_ID, TRAE_CLIENT_VERSION, CONSOLE_BASE } from './auth.ts';
+import { traeFetch } from './http2.ts';
 import { probeChatCapability } from './upstream.ts';
 
 /** 换令牌的超时。比 `TIMEOUT_MS` 长：上游要签发一对密钥，实测比普通请求慢好几倍。 */
@@ -271,7 +272,7 @@ async function exchangeToken({
       `DeviceID=${body.DeviceInfo.DeviceID || '(空)'} MachineID=${String(body.DeviceInfo.MachineID).slice(0, 8)}… ` +
       `ClientVersion=${body.DeviceInfo.ClientVersion} host=${base}`,
   );
-  const response = await fetch(`${base}${EXCHANGE_PATH}`, {
+  const response = await traeFetch(`${base}${EXCHANGE_PATH}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-cloudide-token': '' },
     body: JSON.stringify(body),

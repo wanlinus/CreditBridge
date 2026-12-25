@@ -89,7 +89,7 @@ v2 之后它只有一个对外入口：`/v1/*`（OpenAI 兼容）+ `/api/*` 和�
 | 通道 | `idPrefix` | 多账号 | 对话怎么走 | 额度/签到 | 登录形态 |
 |---|---|---|---|---|---|
 | WorkBuddy | `wb` | ✅ | 纯 HTTP `/v2/chat/completions`（原样透传 OpenAI chunk） | `/v2/billing/*` | 网页授权（URL） |
-| Trae CN | `tr` | ✅ | 纯 HTTP `create_agent_task`（masticate 加密，私有 SSE 方言，需双向翻译） | `batch_get_detail_param` + 签到接口 | 网页授权（URL，**要环回回调**） |
+| Trae CN | `tr` | ✅ | HTTP/2 `create_agent_task`（masticate 加密，私有 SSE 方言，需双向翻译） | `batch_get_detail_param` + 签到接口 | 网页授权（URL，**要环回回调**） |
 | Qoder | `qd` | ✅ | 纯 HTTP SSE（COSY 签名，外层包内层） | `/sash/*` | 设备码授权（一次） |
 | Loomy | `lo` | ✅ | 纯 HTTP `/api/v1/chat/completions`（原样透传） | `auth/points-summary` + `points/usage` | **浏览器授权 + 粘贴 cookie**（`onPrompt`） |
 | 豆包 | `db` | ✅ | 纯 HTTP 自定义 SSE（`patch_op` 结构，需双向翻译） | `/alice/commerce/sale/subscription/quota/summary/` | **粘贴 cookie**（`onPrompt`） |

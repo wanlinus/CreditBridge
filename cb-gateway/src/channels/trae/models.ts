@@ -6,6 +6,7 @@
 import type { Account, CatalogModel, ModelInfo } from '../../types.ts';
 import { contextOptions } from '../../shared/model-settings.ts';
 import { AGENT_BASE, TIMEOUT_MS, traeHeaders } from './auth.ts';
+import { traeFetch } from './http2.ts';
 
 /** 取配置用的 function。**故意和对话请求的 `chat_v3` 不同**，原因见文件头。 */
 const CONFIG_FUNCTION = 'solo_agent';
@@ -154,7 +155,7 @@ export async function fetchModels(credential: any, force = false): Promise<TraeM
     return cache.models;
   }
 
-  const response = await fetch(`${AGENT_BASE}/api/ide/v1/batch_get_detail_param`, {
+  const response = await traeFetch(`${AGENT_BASE}/api/ide/v1/batch_get_detail_param`, {
     method: 'POST',
     headers: {
       ...traeHeaders(credential),

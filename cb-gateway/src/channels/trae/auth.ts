@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 
 import type { IdentityPatch, TraeCredential } from '../../types.ts';
 import { credentialExpired, credentialUnavailable } from '../../shared/credential-error.ts';
+import { traeFetch } from './http2.ts';
 
 /** 所有出站请求的超时。上游挂起时无限等待会让整个通道卡死，必须每个 fetch 都带。 */
 export const TIMEOUT_MS = 20_000;
@@ -47,7 +48,7 @@ const VERSION_URL = 'https://api.trae.cn/icube/api/v1/native/version/trae/cn/lat
  * 不是 `appVersion`），自动改它没有依据。
  */
 export async function fetchIdentity(): Promise<IdentityPatch> {
-  const response = await fetch(VERSION_URL, { signal: AbortSignal.timeout(TIMEOUT_MS) });
+  const response = await traeFetch(VERSION_URL, { signal: AbortSignal.timeout(TIMEOUT_MS) });
   if (!response.ok) throw new Error(`版本接口 HTTP ${response.status}`);
   const body = (await response.json()) as any;
   const win32 = body?.data?.manifest?.win32;
@@ -215,7 +216,7 @@ export async function refreshTraeCredential(credential: TraeCredential): Promise
   const base = credential.refreshBase || ACCOUNT_BASE;
   let response;
   try {
-    response = await fetch(`${base}${EXCHANGE_PATH}`, {
+    response = await traeFetch(`${base}${EXCHANGE_PATH}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

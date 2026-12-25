@@ -3,12 +3,16 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { check, section, done } from './_helpers.mjs';
 
 const tempData = fs.mkdtempSync(path.join(os.tmpdir(), 'qb-trae-agent-v3-'));
 process.env.QB_DATA_DIR = tempData;
 
 const trae = await import('../src/channels/trae/upstream.ts');
+const traeHttp = await import('../src/channels/trae/http2.ts');
+// 离线 mock 继续打 globalThis.fetch；生产默认的 transport 是真实 HTTP/2。
+traeHttp.setTraeTransport((url, init) => globalThis.fetch(url, init));
 const MASTICATE_KEY = Buffer.from('6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955', 'hex');
 
 function decrypt(body, pin, requestedAt) {
@@ -267,4 +271,90 @@ check('403 只请求一次，不触发 refresh 重试', fetchCount, 1);
 check('403 不改内存里的凭据', account.credential.token, 'test-token');
 
 globalThis.fetch = originalFetch;
+
+section('9. HTTP/2 传输');
+traeHttp.setTraeTransport(traeHttp.http2Fetch);
+const nodeHttp2 = await import('node:http2');
+const h2Server = nodeHttp2.createServer();
+h2Server.on('stream', (stream, headers) => {
+  stream.on('error', () => {});
+  if (headers[':path'] === '/echo') {
+    const chunks = [];
+    stream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    stream.on('end', () => {
+      stream.respond({ ':status': 200, 'content-type': 'application/json' });
+      stream.end(
+        JSON.stringify({
+          method: headers[':method'],
+          test: headers['x-test'],
+          body: Buffer.concat(chunks).toString('utf8'),
+        }),
+      );
+    });
+    return;
+  }
+  if (headers[':path'] === '/stream') {
+    stream.respond({ ':status': 200, 'content-type': 'text/event-stream' });
+    stream.write('event:one\ndata:1\n\n');
+    setTimeout(() => {
+      stream.write('event:two\ndata:2\n\n');
+      stream.end();
+    }, 5);
+    return;
+  }
+  if (headers[':path'] === '/gzip') {
+    const packed = gzipSync(Buffer.from(JSON.stringify({ ok: true })));
+    stream.respond({
+      ':status': 200,
+      'content-type': 'application/json',
+      'content-encoding': 'gzip',
+      'content-length': String(packed.length),
+    });
+    stream.end(packed);
+    return;
+  }
+  if (headers[':path'] === '/hang') return;
+  stream.respond({ ':status': 404 });
+  stream.end();
+});
+await new Promise((resolve) => h2Server.listen(0, '127.0.0.1', resolve));
+const h2Address = h2Server.address();
+const h2Base = `http://127.0.0.1:${typeof h2Address === 'object' && h2Address ? h2Address.port : 0}`;
+const h2Response = await traeHttp.traeFetch(`${h2Base}/echo`, {
+  method: 'POST',
+  headers: { 'x-test': 'yes' },
+  body: 'hello',
+});
+check('HTTP/2 返回 200', h2Response.status, 200);
+const h2Echo = await h2Response.json();
+check('HTTP/2 method', h2Echo.method, 'POST');
+check('HTTP/2 自定义头', h2Echo.test, 'yes');
+check('HTTP/2 POST body', h2Echo.body, 'hello');
+const h2StreamResponse = await traeHttp.traeFetch(`${h2Base}/stream`);
+let h2StreamText = '';
+for await (const chunk of h2StreamResponse.body) h2StreamText += Buffer.from(chunk).toString('utf8');
+check('HTTP/2 流式响应完整', h2StreamText, 'event:one\ndata:1\n\nevent:two\ndata:2\n\n');
+const h2GzipResponse = await traeHttp.traeFetch(`${h2Base}/gzip`);
+check('HTTP/2 自动解 gzip', (await h2GzipResponse.json()).ok, true);
+const abortController = new AbortController();
+const abortTimer = setTimeout(() => abortController.abort(), 20);
+let h2Aborted = false;
+try {
+  await traeHttp.traeFetch(`${h2Base}/hang`, { signal: abortController.signal });
+} catch (error) {
+  h2Aborted = error?.name === 'AbortError';
+}
+clearTimeout(abortTimer);
+check('HTTP/2 按 signal 取消', h2Aborted, true);
+traeHttp.closeTraeHttp2Sessions();
+await new Promise((resolve) => {
+  const timer = setTimeout(() => {
+    h2Server.closeAllConnections?.();
+    resolve(undefined);
+  }, 1000);
+  h2Server.close(() => {
+    clearTimeout(timer);
+    resolve(undefined);
+  });
+});
 done();

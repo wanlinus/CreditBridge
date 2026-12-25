@@ -6,6 +6,7 @@ import { crc32 } from 'node:zlib';
 
 import { UpstreamError } from '../../shared/upstream-error.ts';
 import { AGENT_BASE, traeHeaders } from './auth.ts';
+import { traeFetch } from './http2.ts';
 
 const MIME_TO_EXT: Record<string, string> = {
   'image/png': 'png',
@@ -97,7 +98,7 @@ function findOverrideId(value: any): string {
 }
 
 async function postJson(credential: any, pathname: string, payload: any): Promise<any> {
-  const response = await fetch(`${AGENT_BASE}${pathname}`, {
+  const response = await traeFetch(`${AGENT_BASE}${pathname}`, {
     method: 'POST',
     headers: { ...traeHeaders(credential), Accept: 'application/json' },
     body: JSON.stringify(payload),
@@ -150,6 +151,7 @@ export async function uploadTraeImage(credential: any, data: Buffer, mime: strin
     putUrl = `${host.replace(/\/+$/u, '')}/${storeUri.replace(/^\/+/u, '')}`;
   }
 
+  // 对象存储上传域名不支持 HTTP/2，PUT 仍走 HTTP/1.1。
   const put = await fetch(putUrl, {
     method: 'PUT',
     headers: {

@@ -408,6 +408,7 @@ docker run -d -p 7801:7801 -v cb-data:/app/data ghcr.io/wanlinus/creditbridge:la
 
 - **Trae 不回报单次积分**：它的 SSE 只报 token，账本里那一行的 `credit` 恒为 `null`。积分只读官方余额，网关不做逐请求结算（2026-11-13 起，Trae 那套「请求前后读计数器做差」已删）。
 - **Trae 对话入口是 `create_agent_task`**：旧 `llm_utils_chat` 已不再对第三方放行。若看到 `403 access_rejected [U002]`，先确认镜像包含这次改写，别当凭据失效；模型目录/额度/签到仍走旧接口。
+- **Trae API 请求走 HTTP/2**：网关用 `node:http2` 对 `api5-normal`、`api.trae.cn`、`api.trae.com.cn` 复用 session；图片上传 PUT 的对象存储域名只支持 HTTP/1.1，仍走 `fetch`。TLS 指纹还是 Node，不是 TTNet/aha——只是 HTTP 版本对齐。
 - **Trae 能到 100 万上下文**：新版 `create_agent_task` 的 `config_name` / `model_name` 传裸模型 id，服务端在 `model_config` 事件里自己选 `__max` 或 `__dev`。网关仍从模型目录的 `__max` 变体读取窗口报给 DSH（`/v1/models` 显示 `context_length: 1000000`、`max_output_tokens: 64000`）；旧 `llm_utils_chat` 的顶层 `config_name` + `__max` 后缀那套已不再使用。
 - **Trae 的大上下文很贵**：实测约 **45 积分 / 100 万 prompt token**（1.5M token 花了 68.7 积分）。WorkBuddy 便宜一个数量级，长上下文优先走 `wb-1/*`。
 - **Trae 的模型目录读 `solo_agent`**：对话走 `create_agent_task`，`function` 也是 `solo_agent`；旧 `chat_v3` 窄表不再参与。目录窗口按更宽的 `solo_agent` 报，别顺手换成 `chat_v3`。

@@ -18,6 +18,7 @@ import {
 } from './auth.ts';
 import { TRAE_AGENT_VARIABLES } from './agent-profile.ts';
 import { parseInlineImage, uploadTraeImage } from './images.ts';
+import { traeFetch } from './http2.ts';
 
 const CREATE_TASK_PATH = '/api/agent/v3/create_agent_task';
 const CHAT_TIMEOUT_MS = 600_000;
@@ -871,7 +872,7 @@ export async function chatTrae(account: Account, request: ChatRequest): Promise<
 
   const send = async (headers: Record<string, string>, body: string) => {
     try {
-      return await fetch(`${AGENT_BASE}${CREATE_TASK_PATH}`, { method: 'POST', headers, body, signal });
+      return await traeFetch(`${AGENT_BASE}${CREATE_TASK_PATH}`, { method: 'POST', headers, body, signal });
     } catch (error: any) {
       log(`trae chat transport error: ${error.message}`);
       throw new UpstreamError(502, `Trae 请求发送失败：${error.message}`, { code: 'trae_transport' });
@@ -1033,7 +1034,7 @@ export async function probeChatCapability(credential: any): Promise<ChatProbeRes
   const headers = traeHeaders(credential, { pin: encrypted.pin, requestedAt: encrypted.requestedAt });
   let response: Response;
   try {
-    response = await fetch(`${AGENT_BASE}${CREATE_TASK_PATH}`, {
+    response = await traeFetch(`${AGENT_BASE}${CREATE_TASK_PATH}`, {
       method: 'POST',
       headers,
       body: encrypted.body,

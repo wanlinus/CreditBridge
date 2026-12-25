@@ -114,7 +114,7 @@
   | 路由边界 / `/v1/*` 只认 Bearer | `test:routes` |
   | 豆包风控码判定 | `test:doubao` |
   | Loomy 报文/目录/余额归一（cookie、深链回调、字段兜底） | `test:loomy` |
-  | Trae 新版对话（`create_agent_task` / masticate 加密 / SSE 翻译 / 工具调用） | `test:trae` |
+  | Trae 新版对话（`create_agent_task` / masticate 加密 / HTTP/2 / SSE 翻译 / 工具调用） | `test:trae` |
   | 前端页面 / 静态资源 | `test:http` + `npm run check:web` |
 
   **这几套钉的都是「不会报错、只会让数字悄悄错」的地方**（细节在各自文件头注释里）：
